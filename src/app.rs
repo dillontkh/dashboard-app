@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Timelike};
 use iced::futures::SinkExt;
+use iced::daemon::Appearance;
 use iced::{Point, Size, Subscription, Task, Theme, window};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
@@ -96,6 +97,9 @@ fn dashboard_window_settings(cfg: &AppConfig) -> window::Settings {
         position,
         min_size: Some(Size::new(720.0, 280.0)),
         icon: app_window_icon(),
+        // Transparent surface so the DWM acrylic backdrop (frosted glass) shows through.
+        // When frosted glass is disabled, the program style paints an opaque background.
+        transparent: true,
         ..window::Settings::default()
     }
 }
@@ -209,6 +213,22 @@ impl DashboardApp {
 
     pub fn theme(&self, _id: window::Id) -> Theme {
         theme::app_theme(self.draft_config.theme_mode)
+    }
+
+    /// Program-wide renderer style. With frosted glass enabled the window background is
+    /// cleared to transparent so the desktop (wallpaper) shows through the gaps;
+    /// otherwise it paints an opaque background.
+    pub fn program_appearance(&self, _theme: &Theme) -> Appearance {
+        let p = theme::palette(self.draft_config.theme_mode);
+        let transparent = self.draft_config.frosted_glass;
+        Appearance {
+            background_color: if transparent {
+                iced::Color::TRANSPARENT
+            } else {
+                p.bg_canvas
+            },
+            text_color: p.text_primary,
+        }
     }
 
     pub fn view(&self, id: window::Id) -> iced::Element<'_, Message> {
@@ -522,7 +542,14 @@ impl DashboardApp {
                 self.draft_config.theme_mode = mode;
                 self.telemetry_caches.clear();
                 self.status_banner = None;
-                Task::none()
+                // Re-sync frosted glass so the acrylic tint / dark-mode backdrop follows the theme.
+                frosted_glass_task(self.dashboard_id, &self.draft_config)
+            }
+
+            UiMessage::SetFrostedGlass(enabled) => {
+                self.draft_config.frosted_glass = enabled;
+                self.status_banner = None;
+                frosted_glass_task(self.dashboard_id, &self.draft_config)
             }
 
             UiMessage::SetClockFormat(fmt) => {
@@ -655,7 +682,7 @@ impl DashboardApp {
 
             UiMessage::RevertSettings => {
                 self.revert_draft();
-                Task::none()
+                frosted_glass_task(self.dashboard_id, &self.config)
             }
 
             UiMessage::SaveSettings => {
@@ -701,7 +728,8 @@ impl DashboardApp {
         match event {
             window::Event::Opened { size, .. } => {
                 self.dashboard_size = size;
-                let sync_task = sync_window_task(id, self.display_mode);
+                let sync_task = sync_window_task(id, self.display_mode)
+                    .chain(frosted_glass_task(id, &self.draft_config));
                 let iced_mode = iced_mode_for_display_mode(self.display_mode);
                 if iced_mode != window::Mode::Windowed {
                     window::change_mode(id, iced_mode).chain(sync_task)
@@ -794,7 +822,13 @@ impl DashboardApp {
         self.status_banner = None;
         let (settings_id, open_task) = window::open(settings_window_settings(&self.config));
         self.settings_id = Some(settings_id);
-        open_task.map(|_| Message::WindowOpened)
+
+        // New iced/winit windows are shown with SW_SHOWNOACTIVATE, so the settings
+        // window would silently appear *behind* the active window. Once the window
+        // is created, bring it to the front and give it input focus.
+        open_task
+            .then(move |_| window::gain_focus::<Message>(settings_id))
+            .map(|_| Message::WindowOpened)
     }
 
     fn apply_display_mode(&mut self, mode: DisplayMode) -> Task<Message> {
@@ -813,6 +847,7 @@ impl DashboardApp {
         let iced_mode = iced_mode_for_display_mode(mode);
         window::change_mode(self.dashboard_id, iced_mode)
             .chain(sync_window_task(self.dashboard_id, mode))
+            .chain(frosted_glass_task(self.dashboard_id, &self.draft_config))
     }
 
     fn spawn_initial_telemetry(&self) -> Task<Message> {
@@ -852,6 +887,7 @@ impl DashboardApp {
                 self.interval_input = self.config.telemetry_interval_ms.to_string();
                 self.telemetry_caches.clear();
                 self.status_banner = Some(success_banner.to_string());
+                let frosted = frosted_glass_task(self.dashboard_id, &self.config);
                 if self.display_mode != new_mode {
                     self.display_mode = new_mode;
                     if let Some(tray) = &self.tray {
@@ -859,8 +895,10 @@ impl DashboardApp {
                     }
                     let iced_mode = iced_mode_for_display_mode(new_mode);
                     return window::change_mode(self.dashboard_id, iced_mode)
-                        .chain(sync_window_task(self.dashboard_id, new_mode));
+                        .chain(sync_window_task(self.dashboard_id, new_mode))
+                        .chain(frosted);
                 }
+                return frosted;
             }
             Err(err) => {
                 self.status_banner = Some(err);
@@ -953,6 +991,15 @@ fn sync_window_task(id: window::Id, mode: DisplayMode) -> Task<Message> {
         win::window_ctrl::sync_window_behavior(handle.as_raw(), mode)
     })
     .map(Message::WindowBehaviorSynced)
+}
+
+fn frosted_glass_task(id: window::Id, cfg: &AppConfig) -> Task<Message> {
+    let enabled = cfg.frosted_glass;
+    let dark = cfg.theme_mode == crate::config::ThemeMode::Dark;
+    window::run_with_handle(id, move |handle| {
+        win::window_ctrl::set_frosted_glass(handle.as_raw(), enabled, dark);
+    })
+    .discard()
 }
 
 fn maintain_display_task(id: window::Id, mode: DisplayMode) -> Task<Message> {

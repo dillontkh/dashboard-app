@@ -564,6 +564,8 @@ pub struct AppConfig {
     pub clock_format: ClockFormat,
     #[serde(default)]
     pub launch_at_startup: bool,
+    #[serde(default = "default_frosted_glass")]
+    pub frosted_glass: bool,
     #[serde(default = "default_interval_ms")]
     pub telemetry_interval_ms: u64,
     #[serde(default)]
@@ -578,6 +580,10 @@ pub struct AppConfig {
 
 fn default_interval_ms() -> u64 {
     5000
+}
+
+fn default_frosted_glass() -> bool {
+    true
 }
 
 fn default_launchers() -> Vec<LauncherItem> {
@@ -628,6 +634,7 @@ impl Default for AppConfig {
             theme_mode: ThemeMode::Dark,
             clock_format: ClockFormat::H24,
             launch_at_startup: false,
+            frosted_glass: default_frosted_glass(),
             telemetry_interval_ms: default_interval_ms(),
             window: WindowPlacement::default(),
             settings_window: SettingsWindowPlacement::default(),

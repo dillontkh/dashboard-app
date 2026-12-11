@@ -73,6 +73,23 @@ pub fn palette(mode: ThemeMode) -> AppPalette {
     }
 }
 
+/// Palette variant used when frosted glass is enabled: the window is fully
+/// transparent (no blur) so the desktop wallpaper shows through sharply — gaps
+/// paint nothing at all, and widget cards are flat black at ~50% opacity.
+/// Text/accent colors stay fully opaque for readability.
+pub fn palette_translucent(mode: ThemeMode) -> AppPalette {
+    let p = palette(mode);
+    AppPalette {
+        bg_canvas: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+        bg_card: Color::from_rgba(0.0, 0.0, 0.0, 0.8),
+        bg_elevated: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+        bg_hover: Color::from_rgba(0.0, 0.0, 0.0, 0.62),
+        border_subtle: with_alpha(p.border_subtle, 0.8),
+        border_strong: with_alpha(p.border_strong, 0.8),
+        ..p
+    }
+}
+
 pub fn app_theme(mode: ThemeMode) -> Theme {
     let p = palette(mode);
     Theme::custom(

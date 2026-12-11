@@ -14,6 +14,10 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE,
     WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWM_SYSTEMBACKDROP_TYPE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMSBT_NONE,
+};
 use windows::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTOPRIMARY,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
@@ -552,6 +556,40 @@ pub fn maintain_display_mode(raw_handle: RawWindowHandle, mode: DisplayMode) {
         return;
     };
     maintain_hwnd_display_mode(hwnd, mode);
+}
+
+/// Configures the window for the "frosted glass" look: the window itself stays
+/// fully transparent (winit's DWM blur-behind empty region enables per-pixel
+/// alpha without blur), gaps paint nothing, and widget cards are translucent in
+/// the UI layer. No DWM blur/backdrop is used — the desktop shows through
+/// sharply. This function just ensures no backdrop material is active and keeps
+/// the titlebar in sync with the theme.
+pub fn set_frosted_glass(raw_handle: RawWindowHandle, enabled: bool, dark_theme: bool) {
+    let Some(hwnd) = hwnd_from_raw(raw_handle) else {
+        return;
+    };
+
+    unsafe {
+        // No blur, no system backdrop — pure per-pixel transparency.
+        let none = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &none as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+
+        if enabled {
+            // Keep the window frame (titlebar) in sync with the theme.
+            let dark_mode: i32 = if dark_theme { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_mode as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 }
 
 /// Computes a centered logical `(x, y)` position on the primary Windows monitor

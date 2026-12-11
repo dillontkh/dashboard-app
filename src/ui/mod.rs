@@ -55,6 +55,8 @@ pub enum UiMessage {
     ResetLayout,
     SwitchSettingsTab(SettingsTab),
     SetThemeMode(ThemeMode),
+    /// Toggle the acrylic "frosted glass" backdrop behind the dashboard window.
+    SetFrostedGlass(bool),
     SetClockFormat(ClockFormat),
     ToggleLaunchAtStartup(bool),
     SetTelemetryIntervalInput(String),
@@ -424,7 +426,13 @@ fn render_widget<'a>(
 }
 
 pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> {
-    let palette = theme::palette(vm.config.theme_mode);
+    // With frosted glass, backgrounds turn translucent black so the wallpaper
+    // shows through the widget cards; gaps paint nothing at all (fully clear).
+    let palette = if vm.config.frosted_glass {
+        theme::palette_translucent(vm.config.theme_mode)
+    } else {
+        theme::palette(vm.config.theme_mode)
+    };
     let scale = compute_dashboard_scale(vm.window_size);
     let outer_pad = (10.0 * scale).round().max(6.0);
     let splitter_size = (12.0 * scale).round().clamp(8.0, 14.0);

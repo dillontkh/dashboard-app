@@ -25,5 +25,6 @@ fn main() -> iced::Result {
         .default_font(theme::APP_FONT)
         .subscription(DashboardApp::subscription)
         .theme(DashboardApp::theme)
+        .style(DashboardApp::program_appearance)
         .run_with(move || DashboardApp::new(cfg, config_path))
 }

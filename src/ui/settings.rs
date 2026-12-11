@@ -469,6 +469,28 @@ fn view_general_tab<'a>(
         palette,
     );
 
+    let frosted_row = setting_row(
+        "Frosted Glass",
+        "Blur the desktop wallpaper behind the dashboard (acrylic)",
+        row![
+            segment_button(
+                "On",
+                draft.frosted_glass,
+                UiMessage::SetFrostedGlass(true),
+                palette,
+            ),
+            segment_button(
+                "Off",
+                !draft.frosted_glass,
+                UiMessage::SetFrostedGlass(false),
+                palette,
+            ),
+        ]
+        .spacing(8)
+        .into(),
+        palette,
+    );
+
     let clock_row = setting_row(
         "Clock Format",
         "12-hour or 24-hour display",
@@ -548,6 +570,8 @@ fn view_general_tab<'a>(
             header,
             Space::with_height(12),
             theme_row,
+            hairline(palette),
+            frosted_row,
             hairline(palette),
             clock_row,
             hairline(palette),
@@ -886,8 +910,15 @@ pub fn view<'a>(
         ..Default::default()
     });
 
-    row![sidebar, vertical_hairline(palette), content_pane]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    container(
+        row![sidebar, vertical_hairline(palette), content_pane]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    // The dashboard window goes transparent with frosted glass; keep the settings
+    // window fully painted (opaque canvas background) so it never shows gaps.
+    .style(theme::canvas_style(palette))
+    .into()
 }
