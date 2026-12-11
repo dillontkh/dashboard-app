@@ -244,14 +244,24 @@ impl SpectrumAnalyzer {
             }
         }
 
+        let mut smoothed_targets = target_bands;
+        if input_active {
+            for i in 0..VISUALIZER_BAND_COUNT {
+                let left = if i > 0 { target_bands[i - 1] } else { target_bands[i] };
+                let right = if i + 1 < VISUALIZER_BAND_COUNT {
+                    target_bands[i + 1]
+                } else {
+                    target_bands[i]
+                };
+                smoothed_targets[i] = left * 0.20 + target_bands[i] * 0.60 + right * 0.20;
+            }
+        }
+
         let mut any_visible = false;
         for i in 0..VISUALIZER_BAND_COUNT {
-            let target = target_bands[i];
-            let current = if target > self.bands[i] {
-                self.bands[i] + (target - self.bands[i]) * 0.78
-            } else {
-                self.bands[i] * 0.66
-            };
+            let target = smoothed_targets[i];
+            let rate = if target > self.bands[i] { 0.38 } else { 0.18 };
+            let current = self.bands[i] + (target - self.bands[i]) * rate;
             self.bands[i] = if current < 0.002 { 0.0 } else { current };
 
             if self.bands[i] >= self.peaks[i] {
@@ -637,8 +647,11 @@ mod tests {
             .collect();
 
         let mut analyzer = SpectrumAnalyzer::new();
-        analyzer.push_samples(&samples);
-        let snap = analyzer.step(sr);
+        let mut snap = VisualizerSnapshot::default();
+        for _ in 0..4 {
+            analyzer.push_samples(&samples);
+            snap = analyzer.step(sr);
+        }
 
         assert!(snap.active);
         let (peak_idx, &peak_val) = snap
@@ -669,7 +682,7 @@ mod tests {
         assert!(active_snap.active);
 
         let mut last = active_snap;
-        for _ in 0..45 {
+        for _ in 0..60 {
             analyzer.push_silence(FFT_SIZE);
             last = analyzer.step(sr);
         }

@@ -78,13 +78,9 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'a> {
         let x_offset = bounds.x + (w - used_w) * 0.5;
         let bottom_y = bounds.y + h;
 
-        let cap_h = (bar_w * 0.30).clamp(2.5, 4.5);
-        let cap_gap = (bar_w * 0.28).clamp(2.5, 4.5);
-        let top_reserve = cap_h + cap_gap + 2.0;
         let rest_h = (bar_w * 0.55).clamp(3.0, 6.0);
-        let max_bar_h = (h - top_reserve).max(rest_h + 2.0);
+        let max_bar_h = (h - 2.0).max(rest_h + 2.0);
         let bar_radius = Radius::from((bar_w * 0.5).min(6.0));
-        let cap_radius = Radius::from(cap_h * 0.5);
 
         for i in 0..bar_count {
             let frac = if bar_count > 1 {
@@ -93,10 +89,9 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'a> {
                 0.0
             };
             let level = sample_band(&self.snapshot.bands, frac);
-            let peak = sample_band(&self.snapshot.peaks, frac).max(level);
             let x = x_offset + (i as f32) * (bar_w + gap);
 
-            if level <= 0.012 && peak <= 0.015 {
+            if level <= 0.012 {
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle::new(
@@ -130,22 +125,6 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'a> {
                 },
                 Background::Color(active_fill),
             );
-
-            if peak > 0.03 {
-                let peak_bar_h = rest_h + peak * (max_bar_h - rest_h);
-                let cap_y = (bottom_y - peak_bar_h - cap_gap - cap_h).max(bounds.y);
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(Point::new(x, cap_y), Size::new(bar_w, cap_h)),
-                        border: Border {
-                            radius: cap_radius,
-                            ..Border::default()
-                        },
-                        shadow: Shadow::default(),
-                    },
-                    Background::Color(theme::with_alpha(base_color, 0.92)),
-                );
-            }
         }
     }
 
