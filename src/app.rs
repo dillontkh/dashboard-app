@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use crate::config::{
     save_config,
 };
 use crate::theme;
-use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, WindowStatus};
+use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
 use crate::ui::{self, DashboardViewModel, SettingsTab, UiMessage};
 use crate::win;
 use crate::win::audio::AudioController;
@@ -29,6 +30,7 @@ pub enum Message {
     Ui(UiMessage),
     ClockTick(DateTime<Local>),
     TelemetrySampled(TelemetrySnapshot),
+    VisualizerSampled(VisualizerSnapshot),
     AudioUpdated(AudioState),
     FlushPlacementSave,
     TrayPoll,
@@ -50,6 +52,9 @@ pub struct DashboardApp {
     last_volume_interaction: Option<Instant>,
     telemetry_collector: Arc<Mutex<TelemetryCollector>>,
     telemetry: TelemetrySnapshot,
+    telemetry_caches: ui::telemetry::TelemetryCaches,
+    visualizer: VisualizerSnapshot,
+    visualizer_device_gen: Arc<AtomicU64>,
     audio_ctrl: AudioController,
     audio: AudioState,
     tray: Option<TrayManager>,
@@ -146,6 +151,9 @@ impl DashboardApp {
             last_volume_interaction: None,
             telemetry_collector: Arc::new(Mutex::new(TelemetryCollector::new())),
             telemetry: TelemetrySnapshot::default(),
+            telemetry_caches: ui::telemetry::TelemetryCaches::default(),
+            visualizer: VisualizerSnapshot::default(),
+            visualizer_device_gen: Arc::new(AtomicU64::new(0)),
             audio_ctrl: AudioController::new(),
             audio: AudioState::default(),
             tray,
@@ -207,6 +215,8 @@ impl DashboardApp {
         let vm = DashboardViewModel {
             config: &self.draft_config,
             telemetry: &self.telemetry,
+            telemetry_caches: &self.telemetry_caches,
+            visualizer: &self.visualizer,
             audio: &self.audio,
             window_size: self.dashboard_size,
             edit_mode: self.edit_mode,
@@ -224,6 +234,10 @@ impl DashboardApp {
             Subscription::run_with_id(
                 ("telemetry", telemetry_ms),
                 telemetry_watch_stream(telemetry_ms, Arc::clone(&self.telemetry_collector)),
+            ),
+            Subscription::run_with_id(
+                "audio-visualizer",
+                visualizer_stream(Arc::clone(&self.visualizer_device_gen)),
             ),
             Subscription::run(audio_watch_stream),
             iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
@@ -261,10 +275,19 @@ impl DashboardApp {
 
             Message::TelemetrySampled(snapshot) => {
                 self.telemetry = snapshot;
+                self.telemetry_caches.clear();
+                Task::none()
+            }
+
+            Message::VisualizerSampled(snapshot) => {
+                self.visualizer = snapshot;
                 Task::none()
             }
 
             Message::AudioUpdated(mut audio) => {
+                if audio.playback_devices != self.audio.playback_devices {
+                    self.visualizer_device_gen.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(last_vol) = self.last_volume_interaction {
                     if last_vol.elapsed() < VOLUME_POLL_SUPPRESS_WINDOW {
                         audio.master_volume = self.audio.master_volume;
@@ -314,6 +337,7 @@ impl DashboardApp {
 
             Message::AudioDeviceSwitched(result) => {
                 self.audio_ctrl.invalidate_cache();
+                self.visualizer_device_gen.fetch_add(1, Ordering::Relaxed);
                 match result {
                     Ok(state) => self.audio = state,
                     Err(err) => self.status_banner = Some(err),
@@ -463,6 +487,7 @@ impl DashboardApp {
 
             UiMessage::SetThemeMode(mode) => {
                 self.draft_config.theme_mode = mode;
+                self.telemetry_caches.clear();
                 self.status_banner = None;
                 Task::none()
             }
@@ -747,6 +772,7 @@ impl DashboardApp {
         ) {
             Ok(new_mode) => {
                 self.interval_input = self.config.telemetry_interval_ms.to_string();
+                self.telemetry_caches.clear();
                 self.status_banner = Some(success_banner.to_string());
                 if self.display_mode != new_mode {
                     self.display_mode = new_mode;
@@ -768,6 +794,7 @@ impl DashboardApp {
     fn revert_draft(&mut self) {
         self.draft_config = self.config.clone();
         self.interval_input = self.config.telemetry_interval_ms.to_string();
+        self.telemetry_caches.clear();
         self.status_banner = Some("Reverted unsaved changes".to_string());
     }
 
@@ -962,6 +989,45 @@ fn audio_watch_stream() -> impl iced::futures::Stream<Item = Message> {
                 if output.send(Message::AudioUpdated(next)).await.is_err() {
                     break;
                 }
+            }
+        }
+    })
+}
+
+struct VisualizerStopGuard(Arc<AtomicBool>);
+
+impl Drop for VisualizerStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn visualizer_stream(
+    device_generation: Arc<AtomicU64>,
+) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, move |mut output| async move {
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = VisualizerStopGuard(Arc::clone(&stop));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VisualizerSnapshot>(2);
+
+        let worker_stop = Arc::clone(&stop);
+        let worker_gen = Arc::clone(&device_generation);
+        let _worker = std::thread::Builder::new()
+            .name(String::from("wasapi-visualizer"))
+            .spawn(move || {
+                win::visualizer::run_loopback_capture_loop(
+                    worker_stop,
+                    worker_gen,
+                    move |snapshot| match tx.try_send(snapshot) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                    },
+                );
+            });
+
+        while let Some(snapshot) = rx.recv().await {
+            if output.send(Message::VisualizerSampled(snapshot)).await.is_err() {
+                break;
             }
         }
     })

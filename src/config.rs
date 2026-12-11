@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -45,14 +45,16 @@ pub enum WidgetKind {
     Clock,
     Volume,
     Telemetry,
+    Visualizer,
     Launcher,
 }
 
 impl WidgetKind {
-    pub const ALL: [WidgetKind; 4] = [
+    pub const ALL: [WidgetKind; 5] = [
         WidgetKind::Clock,
         WidgetKind::Volume,
         WidgetKind::Telemetry,
+        WidgetKind::Visualizer,
         WidgetKind::Launcher,
     ];
 
@@ -61,6 +63,7 @@ impl WidgetKind {
             WidgetKind::Clock => "Clock",
             WidgetKind::Volume => "Volume & Audio",
             WidgetKind::Telemetry => "CPU & GPU",
+            WidgetKind::Visualizer => "Visualizer",
             WidgetKind::Launcher => "Applications",
         }
     }
@@ -123,7 +126,13 @@ fn default_widgets() -> Vec<WidgetSlot> {
             kind: WidgetKind::Telemetry,
             column: 1,
             order: 0,
-            height_weight: 100.0,
+            height_weight: 62.0,
+        },
+        WidgetSlot {
+            kind: WidgetKind::Visualizer,
+            column: 1,
+            order: 1,
+            height_weight: 38.0,
         },
         WidgetSlot {
             kind: WidgetKind::Launcher,
@@ -641,6 +650,42 @@ impl AppConfig {
             if self.window.fullscreen && self.window.display_mode == DisplayMode::Windowed {
                 self.window.display_mode = DisplayMode::Borderless;
             }
+            changed = true;
+        }
+        if self.config_version < 3 {
+            let has_visualizer = self
+                .layout
+                .widgets
+                .iter()
+                .any(|w| w.kind == WidgetKind::Visualizer);
+            if !has_visualizer {
+                if let Some(tel_idx) = self
+                    .layout
+                    .widgets
+                    .iter()
+                    .position(|w| w.kind == WidgetKind::Telemetry)
+                {
+                    let tel_col = self.layout.widgets[tel_idx].column;
+                    let tel_order = self.layout.widgets[tel_idx].order;
+                    let orig_h = self.layout.widgets[tel_idx].height_weight;
+                    let tel_h = (orig_h * 0.62).max(12.0);
+                    let vis_h = (orig_h - tel_h).max(12.0);
+                    self.layout.widgets[tel_idx].height_weight = tel_h;
+
+                    for w in &mut self.layout.widgets {
+                        if w.column == tel_col && w.order > tel_order {
+                            w.order += 1;
+                        }
+                    }
+
+                    self.layout.widgets.push(WidgetSlot {
+                        kind: WidgetKind::Visualizer,
+                        column: tel_col,
+                        order: tel_order + 1,
+                        height_weight: vis_h,
+                    });
+                }
+            }
             self.config_version = CURRENT_CONFIG_VERSION;
             changed = true;
         }
@@ -712,11 +757,11 @@ mod tests {
         assert_eq!(cols[0].2[0].kind, WidgetKind::Clock);
         assert_eq!(cols[1].2[0].kind, WidgetKind::Volume);
 
-        // Move Volume right merges it into Telemetry's column and compacts columns back to 3
+        // Move Volume right merges it into Telemetry/Visualizer column and compacts columns back to 3
         layout.move_widget(WidgetKind::Volume, MoveDirection::Right);
         let cols = layout.columns();
         assert_eq!(cols.len(), 3);
-        assert_eq!(cols[1].2.len(), 2);
+        assert_eq!(cols[1].2.len(), 3);
     }
 
     #[test]
@@ -765,11 +810,11 @@ telemetry_interval_ms = 1000
         assert!((col0[0].height_weight - 50.0).abs() < 1e-3);
         assert!((col0[1].height_weight - 50.0).abs() < 1e-3);
 
-        // Drop standalone Telemetry into a new leftmost column (reorders to col 0; still 3 columns)
-        layout.drop_widget(WidgetKind::Telemetry, DropTarget::NewColumn(0));
+        // Drop standalone Launcher into a new leftmost column (reorders to col 0; still 3 columns)
+        layout.drop_widget(WidgetKind::Launcher, DropTarget::NewColumn(0));
         let cols = layout.columns();
         assert_eq!(cols.len(), 3);
-        assert_eq!(cols[0].2[0].kind, WidgetKind::Telemetry);
+        assert_eq!(cols[0].2[0].kind, WidgetKind::Launcher);
 
         // Split Clock out of col 1 ([Clock, Volume]) into a new leftmost column -> 4 columns
         layout.drop_widget(WidgetKind::Clock, DropTarget::NewColumn(0));
@@ -777,14 +822,57 @@ telemetry_interval_ms = 1000
         assert_eq!(cols.len(), 4);
         assert_eq!(cols[0].2[0].kind, WidgetKind::Clock);
 
-        // Drop Telemetry under Clock in col 0 -> merges back to 3 columns
+        // Drop Launcher under Clock in col 0 -> merges back to 3 columns
         layout.drop_widget(
-            WidgetKind::Telemetry,
+            WidgetKind::Launcher,
             DropTarget::InsertInColumn { col: 0, order: 1 },
         );
         let cols = layout.columns();
         assert_eq!(cols.len(), 3);
         assert_eq!(cols[0].2.len(), 2);
-        assert_eq!(cols[0].2[1].kind, WidgetKind::Telemetry);
+        assert_eq!(cols[0].2[1].kind, WidgetKind::Launcher);
+    }
+
+    #[test]
+    fn config_v2_inserts_visualizer_directly_below_telemetry() {
+        let legacy_v2 = r#"
+config_version = 2
+
+[layout]
+column_weights = [35.0, 31.0, 34.0]
+
+[[layout.widgets]]
+kind = "clock"
+column = 0
+order = 0
+height_weight = 41.0
+
+[[layout.widgets]]
+kind = "volume"
+column = 0
+order = 1
+height_weight = 59.0
+
+[[layout.widgets]]
+kind = "telemetry"
+column = 1
+order = 0
+height_weight = 100.0
+
+[[layout.widgets]]
+kind = "launcher"
+column = 2
+order = 0
+height_weight = 100.0
+"#;
+        let mut cfg: AppConfig = toml::from_str(legacy_v2).expect("parse v2 config");
+        assert!(cfg.migrate_and_normalize());
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+
+        let cols = cfg.layout.columns();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[1].2.len(), 2);
+        assert_eq!(cols[1].2[0].kind, WidgetKind::Telemetry);
+        assert_eq!(cols[1].2[1].kind, WidgetKind::Visualizer);
     }
 }

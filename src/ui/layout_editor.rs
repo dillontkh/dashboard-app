@@ -244,6 +244,42 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
                 ..Default::default()
             });
         }
+        WidgetKind::Visualizer => {
+            let heights = [0.45_f32, 0.85, 0.65, 1.0, 0.55, 0.75];
+            let bar_w = 4.0_f32;
+            let gap = 3.0_f32;
+            let total_w = (heights.len() as f32) * bar_w + ((heights.len() - 1) as f32) * gap;
+            let max_h = (r.height * 0.34).clamp(10.0, 22.0);
+            let start_x = cx - total_w * 0.5;
+            let base_y = cy + 2.0;
+
+            for (i, h_frac) in heights.iter().enumerate() {
+                let bh = max_h * h_frac;
+                let x = start_x + (i as f32) * (bar_w + gap);
+                let color = if i < heights.len() / 2 {
+                    palette.accent_blue
+                } else {
+                    palette.accent_indigo
+                };
+                let bar = Path::rounded_rectangle(
+                    Point::new(x, base_y - bh),
+                    Size::new(bar_w, bh),
+                    Radius::from(2.0),
+                );
+                frame.fill(&bar, color);
+            }
+
+            frame.fill_text(canvas::Text {
+                content: "Visualizer".to_string(),
+                position: Point::new(cx, cy + 14.0),
+                color: palette.text_muted,
+                size: 11.0.into(),
+                font: theme::font_weight(iced::font::Weight::Medium),
+                horizontal_alignment: Horizontal::Center,
+                vertical_alignment: Vertical::Center,
+                ..Default::default()
+            });
+        }
         WidgetKind::Launcher => {
             let box_w = (r.width * 0.30).clamp(12.0, 32.0);
             let box_h = 8.0;

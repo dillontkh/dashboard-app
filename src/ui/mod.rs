@@ -4,6 +4,7 @@ pub mod launcher;
 pub mod layout_editor;
 pub mod settings;
 pub mod telemetry;
+pub mod visualizer;
 pub mod volume;
 
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use crate::config::{
     WidgetKind,
 };
 use crate::theme::{self, AppPalette};
-use crate::types::{AudioState, TelemetrySnapshot, WindowStatus};
+use crate::types::{AudioState, TelemetrySnapshot, VisualizerSnapshot, WindowStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -70,6 +71,8 @@ pub enum UiMessage {
 pub struct DashboardViewModel<'a> {
     pub config: &'a AppConfig,
     pub telemetry: &'a TelemetrySnapshot,
+    pub telemetry_caches: &'a telemetry::TelemetryCaches,
+    pub visualizer: &'a VisualizerSnapshot,
     pub audio: &'a AudioState,
     pub window_size: Size,
     pub edit_mode: bool,
@@ -327,7 +330,8 @@ fn render_widget<'a>(
     let content: Element<'a, UiMessage> = match kind {
         WidgetKind::Clock => clock::view(vm.now, vm.config.clock_format, palette),
         WidgetKind::Volume => volume::view(vm.audio, palette),
-        WidgetKind::Telemetry => telemetry::view(vm.telemetry, palette),
+        WidgetKind::Telemetry => telemetry::view(vm.telemetry, vm.telemetry_caches, palette),
+        WidgetKind::Visualizer => visualizer::view(vm.visualizer, palette),
         WidgetKind::Launcher => launcher::view(vm.config, palette),
     };
 
@@ -471,7 +475,6 @@ pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> 
         .padding(outer_pad)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::canvas_style(palette))
         .into()
 }
 

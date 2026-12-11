@@ -157,10 +157,14 @@ pub fn card_style(p: AppPalette) -> impl Fn(&Theme) -> container::Style {
             width: 1.0,
             radius: Radius::from(22.0),
         },
-        shadow: Shadow {
-            color: with_alpha(Color::BLACK, if p.is_dark { 0.35 } else { 0.06 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
+        shadow: if p.is_dark {
+            Shadow::default()
+        } else {
+            Shadow {
+                color: with_alpha(Color::BLACK, 0.06),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 16.0,
+            }
         },
     }
 }

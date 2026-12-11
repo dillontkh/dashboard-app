@@ -5,6 +5,25 @@ pub struct TelemetrySnapshot {
     pub gpu_available: bool,
 }
 
+pub const VISUALIZER_BAND_COUNT: usize = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualizerSnapshot {
+    pub bands: [f32; VISUALIZER_BAND_COUNT],
+    pub peaks: [f32; VISUALIZER_BAND_COUNT],
+    pub active: bool,
+}
+
+impl Default for VisualizerSnapshot {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; VISUALIZER_BAND_COUNT],
+            peaks: [0.0; VISUALIZER_BAND_COUNT],
+            active: false,
+        }
+    }
+}
+
 impl Default for TelemetrySnapshot {
     fn default() -> Self {
         Self {
