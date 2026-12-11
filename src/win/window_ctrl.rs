@@ -26,7 +26,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+use windows::Win32::UI::Shell::{ITaskbarList, ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClassNameW,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
@@ -34,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_MOUSEACTIVATE,
     WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w};
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("XeneonDashboard");
@@ -47,6 +47,7 @@ struct SubclassEntry {
     no_activate: bool,
     allow_minimize: bool,
     enforce_topmost: bool,
+    taskbar_hidden: Option<bool>,
 }
 
 static WINDOW_HOOKS: OnceLock<Mutex<HashMap<isize, SubclassEntry>>> = OnceLock::new();
@@ -185,36 +186,66 @@ fn resolve_friendly_monitor_name(gdi_device: &str) -> String {
     }
 }
 
-/// Toggles `WS_EX_TOOLWINDOW` / `WS_EX_APPWINDOW` and hides/re-shows when transitioning so
-/// Windows Explorer reliably removes or restores the taskbar button.
+pub(crate) fn compute_target_ex_style(
+    current_ex_style: isize,
+    hide_from_taskbar: bool,
+    no_activate: bool,
+) -> isize {
+    let tool_flag = WS_EX_TOOLWINDOW.0 as isize;
+    let app_flag = WS_EX_APPWINDOW.0 as isize;
+    let no_act_flag = WS_EX_NOACTIVATE.0 as isize;
+
+    if hide_from_taskbar {
+        let mut s = (current_ex_style | tool_flag) & !app_flag;
+        if no_activate {
+            s |= no_act_flag;
+        } else {
+            s &= !no_act_flag;
+        }
+        s
+    } else {
+        (current_ex_style & !tool_flag & !no_act_flag) | app_flag
+    }
+}
+
+pub(crate) fn should_refresh_taskbar_state(
+    prev_taskbar_hidden: Option<bool>,
+    hide_from_taskbar: bool,
+    current_ex_style: isize,
+    target_ex_style: isize,
+) -> bool {
+    let taskbar_mask = (WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0) as isize;
+    let ex_flag_changed = (current_ex_style & taskbar_mask) != (target_ex_style & taskbar_mask);
+    let mode_transitioned = prev_taskbar_hidden != Some(hide_from_taskbar);
+    ex_flag_changed || mode_transitioned
+}
+
+/// Toggles `WS_EX_TOOLWINDOW` / `WS_EX_APPWINDOW`, hides/re-shows, and updates `ITaskbarList`
+/// when transitioning taskbar visibility—even if `winit::set_fullscreen` already rewrote
+/// `GWL_EXSTYLE` beforehand.
 fn apply_extended_styles(hwnd: HWND, hide_from_taskbar: bool, no_activate: bool) {
+    let hwnd_key = hwnd.0 as isize;
+    let prev_taskbar_hidden = hooks_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&hwnd_key).and_then(|e| e.taskbar_hidden));
+
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let tool_flag = WS_EX_TOOLWINDOW.0 as isize;
-        let app_flag = WS_EX_APPWINDOW.0 as isize;
-        let no_act_flag = WS_EX_NOACTIVATE.0 as isize;
+        let updated = compute_target_ex_style(ex_style, hide_from_taskbar, no_activate);
+        let refresh_taskbar = should_refresh_taskbar_state(
+            prev_taskbar_hidden,
+            hide_from_taskbar,
+            ex_style,
+            updated,
+        );
 
-        let updated = if hide_from_taskbar {
-            let mut s = (ex_style | tool_flag) & !app_flag;
-            if no_activate {
-                s |= no_act_flag;
-            } else {
-                s &= !no_act_flag;
-            }
-            s
-        } else {
-            (ex_style & !tool_flag & !no_act_flag) | app_flag
-        };
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        if refresh_taskbar && was_visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
 
-        let taskbar_flag_changed = (ex_style & (tool_flag | app_flag))
-            != (updated & (tool_flag | app_flag));
-
-        if updated != ex_style {
-            let was_visible = IsWindowVisible(hwnd).as_bool();
-            if taskbar_flag_changed && was_visible {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-
+        if updated != ex_style || refresh_taskbar {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
             let _ = SetWindowPos(
                 hwnd,
@@ -225,50 +256,73 @@ fn apply_extended_styles(hwnd: HWND, hide_from_taskbar: bool, no_activate: bool)
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
-
-            if taskbar_flag_changed && was_visible {
-                let _ = ShowWindow(
-                    hwnd,
-                    if hide_from_taskbar {
-                        SW_SHOWNOACTIVATE
-                    } else {
-                        SW_SHOW
-                    },
-                );
-            }
         }
 
-        if taskbar_flag_changed {
-            set_taskbar_tab_visible(hwnd, !hide_from_taskbar);
+        if refresh_taskbar && was_visible {
+            let _ = ShowWindow(
+                hwnd,
+                if hide_from_taskbar {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
+
+        if refresh_taskbar {
+            let _ = set_taskbar_tab_visible(hwnd, !hide_from_taskbar);
+            if !hide_from_taskbar {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            if let Ok(mut map) = hooks_map().lock() {
+                if let Some(entry) = map.get_mut(&hwnd_key) {
+                    entry.taskbar_hidden = Some(hide_from_taskbar);
+                }
+            }
         }
     }
 }
 
-fn set_taskbar_tab_visible(hwnd: HWND, visible: bool) {
+fn set_taskbar_tab_visible(hwnd: HWND, visible: bool) -> windows::core::Result<()> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = hr.is_ok();
-        if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-            if let Ok(taskbar) =
-                CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-            {
-                if taskbar.HrInit().is_ok() {
-                    if visible {
-                        let _ = taskbar.AddTab(hwnd);
-                    } else {
-                        let _ = taskbar.DeleteTab(hwnd);
-                    }
+        let res = if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+            let taskbar = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+            taskbar.HrInit()?;
+            if visible {
+                if let Ok(taskbar2) = taskbar.cast::<ITaskbarList2>() {
+                    let _ = taskbar2.MarkFullscreenWindow(hwnd, false);
                 }
+                taskbar.AddTab(hwnd)
+            } else {
+                taskbar.DeleteTab(hwnd)
             }
-        }
+        } else {
+            Err(windows::core::Error::from(hr))
+        };
         if should_uninit {
             CoUninitialize();
         }
+        res
     }
 }
 
 fn apply_z_order(hwnd: HWND, keep_topmost: bool) {
     unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let is_topmost = (ex_style & WS_EX_TOPMOST.0 as isize) != 0;
+        if keep_topmost == is_topmost {
+            return;
+        }
         let insert_after = if keep_topmost {
             HWND_TOPMOST
         } else {
@@ -324,6 +378,7 @@ fn sync_subclass(hwnd: HWND, no_activate: bool, allow_minimize: bool, enforce_to
                     no_activate,
                     allow_minimize,
                     enforce_topmost,
+                    taskbar_hidden: None,
                 },
             );
         }
@@ -544,5 +599,136 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
                 Err(format!("Failed to remove startup registry value: {del_status:?}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+    };
+
+    #[test]
+    fn compute_target_ex_style_toggles_taskbar_and_noactivate_flags() {
+        let app = WS_EX_APPWINDOW.0 as isize;
+        let tool = WS_EX_TOOLWINDOW.0 as isize;
+        let no_act = WS_EX_NOACTIVATE.0 as isize;
+
+        let borderless_secondary = compute_target_ex_style(app, true, true);
+        assert_ne!(borderless_secondary & tool, 0);
+        assert_eq!(borderless_secondary & app, 0);
+        assert_ne!(borderless_secondary & no_act, 0);
+
+        let borderless_primary = compute_target_ex_style(borderless_secondary, true, false);
+        assert_ne!(borderless_primary & tool, 0);
+        assert_eq!(borderless_primary & app, 0);
+        assert_eq!(borderless_primary & no_act, 0);
+
+        let restored = compute_target_ex_style(borderless_secondary, false, false);
+        assert_eq!(restored & tool, 0);
+        assert_ne!(restored & app, 0);
+        assert_eq!(restored & no_act, 0);
+    }
+
+    #[test]
+    fn should_refresh_taskbar_detects_fullscreen_to_windowed_even_after_winit_style_reset() {
+        let app = WS_EX_APPWINDOW.0 as isize;
+        // Simulate winit::set_fullscreen(None) having already written WS_EX_APPWINDOW
+        // before sync_window_behavior runs while returning from Fullscreen (prev = Some(true)).
+        let target = compute_target_ex_style(app, false, false);
+        assert_eq!(target, app);
+        assert!(should_refresh_taskbar_state(Some(true), false, app, target));
+
+        // Once Windowed is already synced (prev = Some(false)) and style matches, no churn.
+        assert!(!should_refresh_taskbar_state(Some(false), false, app, target));
+    }
+
+    struct TempHwnd(HWND);
+    impl Drop for TempHwnd {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn real_hwnd_fullscreen_to_windowed_restores_taskbar_state_and_ex_styles() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("STATIC"),
+                w!("XeneonTaskbarStateTest"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("should create hidden test window")
+        };
+        let _guard = TempHwnd(hwnd);
+        let hwnd_key = hwnd.0 as isize;
+
+        let tool = WS_EX_TOOLWINDOW.0 as isize;
+        let app = WS_EX_APPWINDOW.0 as isize;
+        let no_act = WS_EX_NOACTIVATE.0 as isize;
+
+        // 1. Initial Windowed sync
+        sync_subclass(hwnd, false, true, false);
+        apply_extended_styles(hwnd, false, false);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert_ne!(ex & app, 0);
+            assert_eq!(ex & tool, 0);
+        }
+        assert_eq!(
+            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            Some(false)
+        );
+
+        // 2. Enter Fullscreen on secondary monitor
+        sync_subclass(hwnd, true, false, true);
+        apply_extended_styles(hwnd, true, true);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert_eq!(ex & app, 0);
+            assert_ne!(ex & tool, 0);
+            assert_ne!(ex & no_act, 0);
+        }
+        assert_eq!(
+            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            Some(true)
+        );
+
+        // 3. Simulate winit::set_fullscreen(None) resetting GWL_EXSTYLE to WS_EX_APPWINDOW
+        // before sync_window_behavior runs!
+        unsafe {
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current & !tool) | app);
+        }
+
+        // 4. Return to Windowed: must still detect transition and restore taskbar_hidden = Some(false)
+        sync_subclass(hwnd, false, true, false);
+        apply_extended_styles(hwnd, false, false);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert_ne!(ex & app, 0);
+            assert_eq!(ex & tool, 0);
+            assert_eq!(ex & no_act, 0);
+        }
+        assert_eq!(
+            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            Some(false)
+        );
+
+        // Also check COM ITaskbarList AddTab / DeleteTab works on this HWND
+        assert!(set_taskbar_tab_visible(hwnd, false).is_ok());
+        assert!(set_taskbar_tab_visible(hwnd, true).is_ok());
     }
 }
