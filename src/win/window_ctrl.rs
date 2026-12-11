@@ -2,6 +2,7 @@ use crate::config::DisplayMode;
 use crate::types::WindowStatus;
 use raw_window_handle::RawWindowHandle;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -26,15 +27,17 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{ITaskbarList, ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClassNameW,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, MA_NOACTIVATE, MONITORINFOF_PRIMARY, SC_MINIMIZE, SIZE_MINIMIZED,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_MOUSEACTIVATE,
-    WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CallWindowProcW, DefWindowProcW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWLP_WNDPROC,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
+    SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINEVENT_OUTOFCONTEXT, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SIZE,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -51,6 +54,62 @@ struct SubclassEntry {
 }
 
 static WINDOW_HOOKS: OnceLock<Mutex<HashMap<isize, SubclassEntry>>> = OnceLock::new();
+static DASHBOARD_HWND: AtomicIsize = AtomicIsize::new(0);
+static DASHBOARD_MODE: AtomicU8 = AtomicU8::new(0);
+static FOREGROUND_HOOK_ONCE: OnceLock<()> = OnceLock::new();
+
+fn mode_to_u8(mode: DisplayMode) -> u8 {
+    match mode {
+        DisplayMode::Windowed => 0,
+        DisplayMode::Borderless => 1,
+        DisplayMode::Fullscreen => 2,
+    }
+}
+
+fn mode_from_u8(val: u8) -> DisplayMode {
+    match val {
+        1 => DisplayMode::Borderless,
+        2 => DisplayMode::Fullscreen,
+        _ => DisplayMode::Windowed,
+    }
+}
+
+unsafe extern "system" fn foreground_event_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    fg_hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let raw_hwnd = DASHBOARD_HWND.load(Ordering::Acquire);
+    if raw_hwnd == 0 {
+        return;
+    }
+    let mode = mode_from_u8(DASHBOARD_MODE.load(Ordering::Acquire));
+    if mode == DisplayMode::Windowed {
+        return;
+    }
+    let dash_hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    if !fg_hwnd.0.is_null() && is_desktop_shell_window(fg_hwnd) {
+        maintain_hwnd_display_mode(dash_hwnd, mode);
+    }
+}
+
+fn ensure_foreground_hook_installed() {
+    FOREGROUND_HOOK_ONCE.get_or_init(|| unsafe {
+        let _ = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+    });
+}
 
 fn hooks_map() -> &'static Mutex<HashMap<isize, SubclassEntry>> {
     WINDOW_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -95,6 +154,9 @@ unsafe extern "system" fn dashboard_wndproc(
         }
 
         if msg == WM_NCDESTROY {
+            if DASHBOARD_HWND.load(Ordering::Acquire) == hwnd_key {
+                DASHBOARD_HWND.store(0, Ordering::Release);
+            }
             if let Ok(mut map) = hooks_map().lock() {
                 map.remove(&hwnd_key);
             }
@@ -416,6 +478,10 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
     let no_activate_enabled = is_borderless_or_full && is_secondary_monitor;
     let allow_minimize = mode == DisplayMode::Windowed;
 
+    DASHBOARD_HWND.store(hwnd.0 as isize, Ordering::Release);
+    DASHBOARD_MODE.store(mode_to_u8(mode), Ordering::Release);
+    ensure_foreground_hook_installed();
+
     // Sync subclass BEFORE applying z-order so WM_WINDOWPOSCHANGING sees the updated flag.
     sync_subclass(hwnd, no_activate_enabled, allow_minimize, is_true_fullscreen);
     apply_extended_styles(hwnd, is_borderless_or_full, no_activate_enabled);
@@ -429,14 +495,23 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
     }
 }
 
-/// Keeps Borderless Window / Fullscreen visible on `Win + D` and enforces `HWND_TOPMOST` in Fullscreen mode.
-pub fn maintain_display_mode(raw_handle: RawWindowHandle, mode: DisplayMode) {
+fn is_desktop_shell_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut class_buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    class_name == "WorkerW" || class_name == "Progman"
+}
+
+fn maintain_hwnd_display_mode(hwnd: HWND, mode: DisplayMode) {
     if mode == DisplayMode::Windowed {
         return;
     }
-    let Some(hwnd) = hwnd_from_raw(raw_handle) else {
-        return;
-    };
 
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -457,25 +532,26 @@ pub fn maintain_display_mode(raw_handle: RawWindowHandle, mode: DisplayMode) {
         }
 
         let fg = GetForegroundWindow();
-        if !fg.0.is_null() {
-            let mut class_buf = [0u16; 64];
-            let len = GetClassNameW(fg, &mut class_buf);
-            if len > 0 {
-                let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-                if class_name == "WorkerW" || class_name == "Progman" {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOP),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
+        if is_desktop_shell_window(fg) {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
+}
+
+/// Keeps Borderless Window / Fullscreen visible on `Win + D` and enforces `HWND_TOPMOST` in Fullscreen mode.
+pub fn maintain_display_mode(raw_handle: RawWindowHandle, mode: DisplayMode) {
+    let Some(hwnd) = hwnd_from_raw(raw_handle) else {
+        return;
+    };
+    maintain_hwnd_display_mode(hwnd, mode);
 }
 
 /// Computes a centered logical `(x, y)` position on the primary Windows monitor

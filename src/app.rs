@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Timelike};
 use iced::futures::SinkExt;
 use iced::{Point, Size, Subscription, Task, Theme, window};
 use notify::{EventKind, RecursiveMode, Watcher};
+use tokio::sync::Notify;
 
 use crate::config::{
     AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, load_config_from_path,
@@ -27,10 +28,9 @@ const VOLUME_POLL_SUPPRESS_WINDOW: Duration = Duration::from_millis(800);
 pub enum Message {
     Ui(UiMessage),
     ClockTick(DateTime<Local>),
-    TelemetryTick,
     TelemetrySampled(TelemetrySnapshot),
-    AudioTick,
     AudioUpdated(AudioState),
+    FlushPlacementSave,
     TrayPoll,
     WindowEvent(window::Id, window::Event),
     WindowOpened,
@@ -63,8 +63,6 @@ pub struct DashboardApp {
     interval_input: String,
     status_banner: Option<String>,
     now: DateTime<Local>,
-    telemetry_in_flight: bool,
-    audio_in_flight: bool,
 }
 
 fn app_window_icon() -> Option<window::Icon> {
@@ -138,7 +136,7 @@ impl DashboardApp {
             Err(err) => (None, Some(format!("Tray unavailable: {err}"))),
         };
 
-        let mut app = Self {
+        let app = Self {
             config,
             draft_config,
             config_path_str: config_path.to_string_lossy().into_owned(),
@@ -164,14 +162,12 @@ impl DashboardApp {
             interval_input,
             status_banner: tray_warning,
             now: Local::now(),
-            telemetry_in_flight: false,
-            audio_in_flight: false,
         };
 
         let initial_tasks = Task::batch([
             open_dashboard_task.map(|_| Message::WindowOpened),
-            app.spawn_telemetry_sample(),
-            app.spawn_audio_poll(),
+            app.spawn_initial_telemetry(),
+            app.spawn_initial_audio(),
         ]);
 
         (app, initial_tasks)
@@ -224,11 +220,12 @@ impl DashboardApp {
         let telemetry_ms = self.draft_config.telemetry_interval_ms.clamp(250, 60_000);
 
         let mut subs = vec![
-            iced::time::every(Duration::from_millis(500))
-                .map(|_| Message::ClockTick(Local::now())),
-            iced::time::every(Duration::from_millis(telemetry_ms))
-                .map(|_| Message::TelemetryTick),
-            iced::time::every(Duration::from_millis(1500)).map(|_| Message::AudioTick),
+            Subscription::run(clock_minute_stream),
+            Subscription::run_with_id(
+                ("telemetry", telemetry_ms),
+                telemetry_watch_stream(telemetry_ms, Arc::clone(&self.telemetry_collector)),
+            ),
+            Subscription::run(audio_watch_stream),
             iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
             Subscription::run_with_id(
                 ("config-watcher", self.config_path.clone()),
@@ -236,9 +233,17 @@ impl DashboardApp {
             ),
         ];
 
-        if self.tray.is_some() {
+        if let Some(tray) = &self.tray {
+            subs.push(Subscription::run_with_id(
+                "tray-events",
+                tray_event_stream(tray.notifier()),
+            ));
+        }
+
+        if self.pending_placement_save.is_some() {
             subs.push(
-                iced::time::every(Duration::from_millis(150)).map(|_| Message::TrayPoll),
+                iced::time::every(Duration::from_millis(250))
+                    .map(|_| Message::FlushPlacementSave),
             );
         }
 
@@ -251,30 +256,15 @@ impl DashboardApp {
 
             Message::ClockTick(now) => {
                 self.now = now;
-                if let Some(dirty_since) = self.pending_placement_save {
-                    if dirty_since.elapsed() >= PLACEMENT_SAVE_DEBOUNCE {
-                        self.pending_placement_save = None;
-                        self.save_window_placement_to_disk();
-                    }
-                }
-                if self.display_mode != DisplayMode::Windowed {
-                    return maintain_display_task(self.dashboard_id, self.display_mode);
-                }
                 Task::none()
             }
 
-            Message::TelemetryTick => self.spawn_telemetry_sample(),
-
             Message::TelemetrySampled(snapshot) => {
-                self.telemetry_in_flight = false;
                 self.telemetry = snapshot;
                 Task::none()
             }
 
-            Message::AudioTick => self.spawn_audio_poll(),
-
             Message::AudioUpdated(mut audio) => {
-                self.audio_in_flight = false;
                 if let Some(last_vol) = self.last_volume_interaction {
                     if last_vol.elapsed() < VOLUME_POLL_SUPPRESS_WINDOW {
                         audio.master_volume = self.audio.master_volume;
@@ -282,6 +272,16 @@ impl DashboardApp {
                     }
                 }
                 self.audio = audio;
+                Task::none()
+            }
+
+            Message::FlushPlacementSave => {
+                if let Some(dirty_since) = self.pending_placement_save {
+                    if dirty_since.elapsed() >= PLACEMENT_SAVE_DEBOUNCE {
+                        self.pending_placement_save = None;
+                        self.save_window_placement_to_disk();
+                    }
+                }
                 Task::none()
             }
 
@@ -712,11 +712,7 @@ impl DashboardApp {
             .chain(sync_window_task(self.dashboard_id, mode))
     }
 
-    fn spawn_telemetry_sample(&mut self) -> Task<Message> {
-        if self.telemetry_in_flight {
-            return Task::none();
-        }
-        self.telemetry_in_flight = true;
+    fn spawn_initial_telemetry(&self) -> Task<Message> {
         let collector = Arc::clone(&self.telemetry_collector);
         Task::perform(
             async move {
@@ -731,11 +727,7 @@ impl DashboardApp {
         )
     }
 
-    fn spawn_audio_poll(&mut self) -> Task<Message> {
-        if self.audio_in_flight {
-            return Task::none();
-        }
-        self.audio_in_flight = true;
+    fn spawn_initial_audio(&self) -> Task<Message> {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(win::audio::get_audio_state)
@@ -904,6 +896,108 @@ pub fn apply_reload_from_disk(
     Ok(mode)
 }
 
+fn telemetry_display_changed(prev: &TelemetrySnapshot, next: &TelemetrySnapshot) -> bool {
+    prev.gpu_available != next.gpu_available
+        || prev.cpu_percent.clamp(0.0, 100.0).round() as u32
+            != next.cpu_percent.clamp(0.0, 100.0).round() as u32
+        || prev.gpu_percent.clamp(0.0, 100.0).round() as u32
+            != next.gpu_percent.clamp(0.0, 100.0).round() as u32
+}
+
+fn audio_state_changed(prev: &AudioState, next: &AudioState) -> bool {
+    prev.is_muted != next.is_muted
+        || (prev.master_volume - next.master_volume).abs() >= 0.005
+        || prev.playback_devices != next.playback_devices
+        || prev.recording_devices != next.recording_devices
+}
+
+fn clock_minute_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(2, |mut output| async move {
+        let initial = Local::now();
+        let mut last_key = (initial.date_naive(), initial.hour(), initial.minute());
+        loop {
+            let now = Local::now();
+            let remaining_ms = ((60 - now.second().min(59)) as u64 * 1000)
+                .saturating_sub((now.nanosecond() / 1_000_000) as u64)
+                .saturating_add(50);
+            // Cap sleep at 30s so sleep/wake or clock adjustments catch up promptly.
+            tokio::time::sleep(Duration::from_millis(remaining_ms.clamp(250, 30_000))).await;
+            let after = Local::now();
+            let key = (after.date_naive(), after.hour(), after.minute());
+            if key != last_key {
+                last_key = key;
+                if output.send(Message::ClockTick(after)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn tray_event_stream(notify: Arc<Notify>) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(8, move |mut output| async move {
+        loop {
+            notify.notified().await;
+            if output.send(Message::TrayPoll).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn audio_watch_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, |mut output| async move {
+        let mut last_sent: Option<AudioState> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let Ok(next) = tokio::task::spawn_blocking(win::audio::get_audio_state).await else {
+                continue;
+            };
+            let changed = match &last_sent {
+                Some(prev) => audio_state_changed(prev, &next),
+                None => true,
+            };
+            if changed {
+                last_sent = Some(next.clone());
+                if output.send(Message::AudioUpdated(next)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn telemetry_watch_stream(
+    interval_ms: u64,
+    collector: Arc<Mutex<TelemetryCollector>>,
+) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, move |mut output| async move {
+        let mut last_sent: Option<TelemetrySnapshot> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            let c = Arc::clone(&collector);
+            let Ok(next) = tokio::task::spawn_blocking(move || match c.lock() {
+                Ok(mut guard) => guard.sample(),
+                Err(_) => TelemetrySnapshot::default(),
+            })
+            .await
+            else {
+                continue;
+            };
+            let changed = match &last_sent {
+                Some(prev) => telemetry_display_changed(prev, &next),
+                None => true,
+            };
+            if changed {
+                last_sent = Some(next.clone());
+                if output.send(Message::TelemetrySampled(next)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
 fn config_watcher_stream(config_path: PathBuf) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(8, move |mut output| async move {
         let Some(watch_dir) = config_path.parent().map(Path::to_path_buf) else {
@@ -1044,5 +1138,34 @@ mod tests {
 
         let next_id = next_launcher_id(&cfg.launchers);
         assert!(!cfg.launchers.iter().any(|l| l.id == next_id));
+    }
+
+    #[test]
+    fn change_detectors_suppress_identical_idle_redraws() {
+        let a = TelemetrySnapshot {
+            cpu_percent: 12.2,
+            gpu_percent: 4.1,
+            gpu_available: true,
+        };
+        let b = TelemetrySnapshot {
+            cpu_percent: 12.4,
+            gpu_percent: 4.3,
+            gpu_available: true,
+        };
+        let c = TelemetrySnapshot {
+            cpu_percent: 13.0,
+            gpu_percent: 4.3,
+            gpu_available: true,
+        };
+        assert!(!telemetry_display_changed(&a, &b));
+        assert!(telemetry_display_changed(&a, &c));
+
+        let audio_a = AudioState::default();
+        let mut audio_b = audio_a.clone();
+        audio_b.master_volume += 0.001;
+        assert!(!audio_state_changed(&audio_a, &audio_b));
+
+        audio_b.master_volume += 0.02;
+        assert!(audio_state_changed(&audio_a, &audio_b));
     }
 }

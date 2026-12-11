@@ -1,23 +1,31 @@
 use crate::config::DisplayMode;
 use crate::types::TrayCommand;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const ICON_SIZE: u32 = 32;
 
-pub struct TrayManager {
-    _tray_icon: TrayIcon,
+struct TrayIds {
     open_settings_id: MenuId,
     toggle_edit_mode_id: MenuId,
-    _display_mode_submenu: Submenu,
-    windowed_item: CheckMenuItem,
     windowed_id: MenuId,
-    borderless_item: CheckMenuItem,
     borderless_id: MenuId,
-    fullscreen_item: CheckMenuItem,
     fullscreen_id: MenuId,
     reload_config_id: MenuId,
     quit_id: MenuId,
+}
+
+pub struct TrayManager {
+    _tray_icon: TrayIcon,
+    _display_mode_submenu: Submenu,
+    windowed_item: CheckMenuItem,
+    borderless_item: CheckMenuItem,
+    fullscreen_item: CheckMenuItem,
+    queue: Arc<Mutex<VecDeque<TrayCommand>>>,
+    notify: Arc<Notify>,
 }
 
 /// Generates a crisp 32x32 RGBA icon (dark slate rounded card with cyan/indigo dashboard grid glyph).
@@ -106,13 +114,67 @@ impl TrayManager {
         let separator = PredefinedMenuItem::separator();
         let quit = MenuItem::new("Quit", true, None);
 
-        let open_settings_id = open_settings.id().clone();
-        let toggle_edit_mode_id = toggle_edit_mode.id().clone();
-        let windowed_id = windowed_item.id().clone();
-        let borderless_id = borderless_item.id().clone();
-        let fullscreen_id = fullscreen_item.id().clone();
-        let reload_config_id = reload_config.id().clone();
-        let quit_id = quit.id().clone();
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let notify = Arc::new(Notify::new());
+
+        let ids = Arc::new(TrayIds {
+            open_settings_id: open_settings.id().clone(),
+            toggle_edit_mode_id: toggle_edit_mode.id().clone(),
+            windowed_id: windowed_item.id().clone(),
+            borderless_id: borderless_item.id().clone(),
+            fullscreen_id: fullscreen_item.id().clone(),
+            reload_config_id: reload_config.id().clone(),
+            quit_id: quit.id().clone(),
+        });
+
+        {
+            let tray_queue = Arc::clone(&queue);
+            let tray_notify = Arc::clone(&notify);
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                if let TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } = event
+                {
+                    if let Ok(mut guard) = tray_queue.lock() {
+                        guard.push_back(TrayCommand::OpenSettings);
+                    }
+                    tray_notify.notify_one();
+                }
+            }));
+        }
+
+        {
+            let menu_queue = Arc::clone(&queue);
+            let menu_notify = Arc::clone(&notify);
+            let menu_ids = Arc::clone(&ids);
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                let cmd = if event.id == menu_ids.open_settings_id {
+                    Some(TrayCommand::OpenSettings)
+                } else if event.id == menu_ids.toggle_edit_mode_id {
+                    Some(TrayCommand::ToggleEditMode)
+                } else if event.id == menu_ids.windowed_id {
+                    Some(TrayCommand::SetDisplayMode(DisplayMode::Windowed))
+                } else if event.id == menu_ids.borderless_id {
+                    Some(TrayCommand::SetDisplayMode(DisplayMode::Borderless))
+                } else if event.id == menu_ids.fullscreen_id {
+                    Some(TrayCommand::SetDisplayMode(DisplayMode::Fullscreen))
+                } else if event.id == menu_ids.reload_config_id {
+                    Some(TrayCommand::ReloadConfig)
+                } else if event.id == menu_ids.quit_id {
+                    Some(TrayCommand::Quit)
+                } else {
+                    None
+                };
+
+                if let Some(cmd) = cmd {
+                    if let Ok(mut guard) = menu_queue.lock() {
+                        guard.push_back(cmd);
+                    }
+                    menu_notify.notify_one();
+                }
+            }));
+        }
 
         menu.append_items(&[
             &open_settings,
@@ -136,18 +198,17 @@ impl TrayManager {
 
         Ok(Self {
             _tray_icon: tray_icon,
-            open_settings_id,
-            toggle_edit_mode_id,
             _display_mode_submenu: display_mode_submenu,
             windowed_item,
-            windowed_id,
             borderless_item,
-            borderless_id,
             fullscreen_item,
-            fullscreen_id,
-            reload_config_id,
-            quit_id,
+            queue,
+            notify,
         })
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
     }
 
     pub fn update_display_mode(&self, mode: DisplayMode) {
@@ -160,37 +221,10 @@ impl TrayManager {
     }
 
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
-        let mut cmds = Vec::new();
-
-        for event in TrayIconEvent::receiver().try_iter() {
-            if let TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } = event
-            {
-                cmds.push(TrayCommand::OpenSettings);
-            }
-        }
-
-        for event in MenuEvent::receiver().try_iter() {
-            if event.id == self.open_settings_id {
-                cmds.push(TrayCommand::OpenSettings);
-            } else if event.id == self.toggle_edit_mode_id {
-                cmds.push(TrayCommand::ToggleEditMode);
-            } else if event.id == self.windowed_id {
-                cmds.push(TrayCommand::SetDisplayMode(DisplayMode::Windowed));
-            } else if event.id == self.borderless_id {
-                cmds.push(TrayCommand::SetDisplayMode(DisplayMode::Borderless));
-            } else if event.id == self.fullscreen_id {
-                cmds.push(TrayCommand::SetDisplayMode(DisplayMode::Fullscreen));
-            } else if event.id == self.reload_config_id {
-                cmds.push(TrayCommand::ReloadConfig);
-            } else if event.id == self.quit_id {
-                cmds.push(TrayCommand::Quit);
-            }
-        }
-
-        cmds
+        let Ok(mut guard) = self.queue.lock() else {
+            return Vec::new();
+        };
+        guard.drain(..).collect()
     }
 }
 
