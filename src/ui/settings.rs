@@ -6,7 +6,9 @@ use iced::widget::{
 };
 use iced::{Background, Element, Length};
 
-use crate::config::{AppConfig, ClockFormat, DisplayMode, LauncherItem, LauncherKind, ThemeMode};
+use crate::config::{
+    AppConfig, ClockFormat, DisplayMode, LauncherItem, LauncherKind, MoveDirection, ThemeMode,
+};
 use crate::theme::{self, AppPalette};
 use crate::types::WindowStatus;
 use crate::ui::{SettingsTab, UiMessage, icons, layout_editor};
@@ -174,8 +176,31 @@ fn setting_row<'a>(
     .into()
 }
 
+fn launcher_reorder_button<'a>(
+    icon: iced::widget::svg::Svg<'a>,
+    enabled: bool,
+    message: UiMessage,
+    palette: AppPalette,
+) -> Element<'a, UiMessage> {
+    let mut btn = button(
+        container(icon)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding([5, 9])
+    .height(Length::Fixed(32.0))
+    .style(theme::icon_ghost_button_style(palette));
+
+    if enabled {
+        btn = btn.on_press(message);
+    }
+
+    btn.into()
+}
+
 fn launcher_editor_row<'a>(
     index: usize,
+    total: usize,
     item: &'a LauncherItem,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
@@ -209,6 +234,18 @@ fn launcher_editor_row<'a>(
         .color(palette.text_primary)
         .font(theme::font_weight(iced::font::Weight::Semibold)),
         Space::with_width(Length::Fill),
+        launcher_reorder_button(
+            icons::chevron_up(14.0, palette.text_primary),
+            index > 0,
+            UiMessage::MoveLauncher(index, MoveDirection::Up),
+            palette,
+        ),
+        launcher_reorder_button(
+            icons::chevron_down(14.0, palette.text_primary),
+            index + 1 < total,
+            UiMessage::MoveLauncher(index, MoveDirection::Down),
+            palette,
+        ),
         button(
             container(
                 text("Remove")
@@ -503,7 +540,7 @@ fn view_layout_tab<'a>(
 fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<'a, UiMessage> {
     let header = row![
         column![
-            text("Launchers")
+            text("App Launcher")
                 .size(22)
                 .color(palette.text_primary)
                 .font(theme::font_weight(iced::font::Weight::Bold)),
@@ -515,7 +552,7 @@ fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<
         Space::with_width(Length::Fill),
         button(
             container(
-                text("+ Add Launcher")
+                text("+ Add Application")
                     .size(14)
                     .font(theme::font_weight(iced::font::Weight::Bold)),
             )
@@ -531,7 +568,7 @@ fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<
 
     let list: Element<'a, UiMessage> = if draft.launchers.is_empty() {
         container(
-            text("No launchers configured. Click \"+ Add Launcher\" to create one.")
+            text("No applications configured. Click \"+ Add Application\" to create one.")
                 .size(14)
                 .color(palette.text_muted),
         )
@@ -542,7 +579,12 @@ fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<
     } else {
         let mut items_col = column![].spacing(12).width(Length::Fill);
         for (idx, item) in draft.launchers.iter().enumerate() {
-            items_col = items_col.push(launcher_editor_row(idx, item, palette));
+            items_col = items_col.push(launcher_editor_row(
+                idx,
+                draft.launchers.len(),
+                item,
+                palette,
+            ));
         }
         scrollable(items_col)
             .width(Length::Fill)
@@ -594,7 +636,7 @@ pub fn view<'a>(
             Space::with_height(14),
             nav_item("General", SettingsTab::General, active_tab, palette),
             nav_item("Layout", SettingsTab::Layout, active_tab, palette),
-            nav_item("Launchers", SettingsTab::Launchers, active_tab, palette),
+            nav_item("App Launcher", SettingsTab::AppLauncher, active_tab, palette),
             Space::with_height(Length::Fill),
             hairline(palette),
             Space::with_height(6),
@@ -633,7 +675,7 @@ pub fn view<'a>(
     let main_tab_content = match active_tab {
         SettingsTab::General => view_general_tab(draft, interval_input, config_path_str, palette),
         SettingsTab::Layout => view_layout_tab(draft, edit_mode, palette),
-        SettingsTab::Launchers => view_launchers_tab(draft, palette),
+        SettingsTab::AppLauncher => view_launchers_tab(draft, palette),
     };
 
     let status_text = if let Some(banner) = status_banner {

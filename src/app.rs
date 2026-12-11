@@ -10,8 +10,8 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
 
 use crate::config::{
-    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, load_config_from_path,
-    save_config,
+    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, MoveDirection,
+    load_config_from_path, save_config,
 };
 use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
@@ -533,6 +533,26 @@ impl DashboardApp {
             UiMessage::RemoveLauncher(idx) => {
                 if idx < self.draft_config.launchers.len() {
                     self.draft_config.launchers.remove(idx);
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::MoveLauncher(idx, dir) => {
+                let len = self.draft_config.launchers.len();
+                let swap_with = match dir {
+                    MoveDirection::Up => idx.checked_sub(1),
+                    MoveDirection::Down => {
+                        if idx + 1 < len {
+                            Some(idx + 1)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(other) = swap_with {
+                    self.draft_config.launchers.swap(idx, other);
                 }
                 self.status_banner = None;
                 Task::none()

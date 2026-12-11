@@ -30,7 +30,7 @@ pub enum SettingsTab {
     #[default]
     General,
     Layout,
-    Launchers,
+    AppLauncher,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +59,7 @@ pub enum UiMessage {
     SetTelemetryIntervalInput(String),
     AddLauncher,
     RemoveLauncher(usize),
+    MoveLauncher(usize, MoveDirection),
     UpdateLauncherLabel(usize, String),
     UpdateLauncherKind(usize, LauncherKind),
     UpdateLauncherTarget(usize, String),
