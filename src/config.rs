@@ -1,6 +1,26 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    #[default]
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +37,429 @@ pub enum LauncherKind {
     App,
     Url,
     Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetKind {
+    Clock,
+    Volume,
+    Telemetry,
+    Launcher,
+}
+
+impl WidgetKind {
+    pub const ALL: [WidgetKind; 4] = [
+        WidgetKind::Clock,
+        WidgetKind::Volume,
+        WidgetKind::Telemetry,
+        WidgetKind::Launcher,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "Clock",
+            WidgetKind::Volume => "Volume & Audio",
+            WidgetKind::Telemetry => "CPU & GPU",
+            WidgetKind::Launcher => "Applications",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropTarget {
+    NewColumn(usize),
+    InsertInColumn { col: usize, order: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetSlot {
+    pub kind: WidgetKind,
+    pub column: usize,
+    pub order: usize,
+    #[serde(default = "default_height_weight")]
+    pub height_weight: f32,
+}
+
+fn default_height_weight() -> f32 {
+    50.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardLayout {
+    #[serde(default = "default_column_weights")]
+    pub column_weights: Vec<f32>,
+    #[serde(default = "default_widgets")]
+    pub widgets: Vec<WidgetSlot>,
+}
+
+fn default_column_weights() -> Vec<f32> {
+    vec![35.0, 31.0, 34.0]
+}
+
+fn default_widgets() -> Vec<WidgetSlot> {
+    vec![
+        WidgetSlot {
+            kind: WidgetKind::Clock,
+            column: 0,
+            order: 0,
+            height_weight: 41.0,
+        },
+        WidgetSlot {
+            kind: WidgetKind::Volume,
+            column: 0,
+            order: 1,
+            height_weight: 59.0,
+        },
+        WidgetSlot {
+            kind: WidgetKind::Telemetry,
+            column: 1,
+            order: 0,
+            height_weight: 100.0,
+        },
+        WidgetSlot {
+            kind: WidgetKind::Launcher,
+            column: 2,
+            order: 0,
+            height_weight: 100.0,
+        },
+    ]
+}
+
+impl Default for DashboardLayout {
+    fn default() -> Self {
+        Self {
+            column_weights: default_column_weights(),
+            widgets: default_widgets(),
+        }
+    }
+}
+
+impl DashboardLayout {
+    /// Ensures all 4 widgets exist once, column indices are dense `0..cols`,
+    /// `order` indices are `0..rows`, and weights stay positive.
+    pub fn normalize(&mut self) {
+        let mut seen = HashSet::new();
+        self.widgets.retain(|w| seen.insert(w.kind));
+
+        for kind in WidgetKind::ALL {
+            if !seen.contains(&kind) {
+                let next_col = self
+                    .widgets
+                    .iter()
+                    .map(|w| w.column + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.widgets.push(WidgetSlot {
+                    kind,
+                    column: next_col,
+                    order: 0,
+                    height_weight: 100.0,
+                });
+            }
+        }
+
+        let mut grouped: BTreeMap<usize, Vec<WidgetSlot>> = BTreeMap::new();
+        for mut w in self.widgets.drain(..) {
+            if !w.height_weight.is_finite() || w.height_weight < 12.0 {
+                w.height_weight = 50.0;
+            }
+            grouped.entry(w.column).or_default().push(w);
+        }
+
+        let mut new_weights = Vec::with_capacity(grouped.len());
+        let mut new_widgets = Vec::with_capacity(WidgetKind::ALL.len());
+
+        for (dense_col, (orig_col, mut list)) in grouped.into_iter().enumerate() {
+            list.sort_by_key(|w| w.order);
+            for (dense_order, w) in list.iter_mut().enumerate() {
+                w.column = dense_col;
+                w.order = dense_order;
+            }
+            let col_w = self
+                .column_weights
+                .get(orig_col)
+                .copied()
+                .filter(|w| w.is_finite() && *w >= 12.0)
+                .unwrap_or(33.3);
+            new_weights.push(col_w);
+            new_widgets.extend(list);
+        }
+
+        self.column_weights = new_weights;
+        self.widgets = new_widgets;
+    }
+
+    pub fn columns(&self) -> Vec<(usize, f32, Vec<&WidgetSlot>)> {
+        let mut grouped: BTreeMap<usize, Vec<&WidgetSlot>> = BTreeMap::new();
+        for slot in &self.widgets {
+            grouped.entry(slot.column).or_default().push(slot);
+        }
+        grouped
+            .into_iter()
+            .map(|(col_idx, mut list)| {
+                list.sort_by_key(|w| w.order);
+                let weight = self
+                    .column_weights
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(33.3)
+                    .max(12.0);
+                (col_idx, weight, list)
+            })
+            .collect()
+    }
+
+    pub fn can_move(&self, kind: WidgetKind, dir: MoveDirection) -> bool {
+        let Some(slot) = self.widgets.iter().find(|w| w.kind == kind) else {
+            return false;
+        };
+        let col_count = self.column_weights.len();
+        let siblings: Vec<&WidgetSlot> = self
+            .widgets
+            .iter()
+            .filter(|w| w.column == slot.column)
+            .collect();
+
+        match dir {
+            MoveDirection::Up => slot.order > 0,
+            MoveDirection::Down => slot.order + 1 < siblings.len(),
+            MoveDirection::Left => slot.column > 0 || siblings.len() > 1,
+            MoveDirection::Right => slot.column + 1 < col_count || siblings.len() > 1,
+        }
+    }
+
+    pub fn move_widget(&mut self, kind: WidgetKind, dir: MoveDirection) {
+        self.normalize();
+        if !self.can_move(kind, dir) {
+            return;
+        }
+
+        let Some(idx) = self.widgets.iter().position(|w| w.kind == kind) else {
+            return;
+        };
+        let col = self.widgets[idx].column;
+        let order = self.widgets[idx].order;
+        let col_count = self.column_weights.len();
+        let siblings_len = self.widgets.iter().filter(|w| w.column == col).count();
+
+        match dir {
+            MoveDirection::Up => {
+                if let Some(prev_idx) = self
+                    .widgets
+                    .iter()
+                    .position(|w| w.column == col && w.order == order - 1)
+                {
+                    self.widgets[idx].order = order - 1;
+                    self.widgets[prev_idx].order = order;
+                }
+            }
+            MoveDirection::Down => {
+                if let Some(next_idx) = self
+                    .widgets
+                    .iter()
+                    .position(|w| w.column == col && w.order == order + 1)
+                {
+                    self.widgets[idx].order = order + 1;
+                    self.widgets[next_idx].order = order;
+                }
+            }
+            MoveDirection::Left => {
+                if col > 0 {
+                    let target_col = col - 1;
+                    let target_len = self
+                        .widgets
+                        .iter()
+                        .filter(|w| w.column == target_col)
+                        .count();
+                    self.widgets[idx].column = target_col;
+                    self.widgets[idx].order = target_len;
+                    self.widgets[idx].height_weight = 50.0;
+                } else if siblings_len > 1 {
+                    // Split into a new leftmost column by shifting existing columns right.
+                    for w in &mut self.widgets {
+                        w.column += 1;
+                    }
+                    self.widgets[idx].column = 0;
+                    self.widgets[idx].order = 0;
+                    self.widgets[idx].height_weight = 100.0;
+                    self.column_weights.insert(0, 30.0);
+                }
+            }
+            MoveDirection::Right => {
+                if col + 1 < col_count {
+                    let target_col = col + 1;
+                    let target_len = self
+                        .widgets
+                        .iter()
+                        .filter(|w| w.column == target_col)
+                        .count();
+                    self.widgets[idx].column = target_col;
+                    self.widgets[idx].order = target_len;
+                    self.widgets[idx].height_weight = 50.0;
+                } else if siblings_len > 1 {
+                    // Split into a new rightmost column.
+                    self.widgets[idx].column = col_count;
+                    self.widgets[idx].order = 0;
+                    self.widgets[idx].height_weight = 100.0;
+                    self.column_weights.push(30.0);
+                }
+            }
+        }
+
+        self.normalize();
+    }
+
+    pub fn resize_columns(&mut self, left_col: usize, delta_weight: f32) {
+        if left_col + 1 >= self.column_weights.len() || !delta_weight.is_finite() {
+            return;
+        }
+        let total_sum: f32 = self.column_weights.iter().sum();
+        let min_weight = (total_sum * 0.14).max(10.0);
+        let pair_total = self.column_weights[left_col] + self.column_weights[left_col + 1];
+        if pair_total <= min_weight * 2.0 {
+            return;
+        }
+
+        let new_left = (self.column_weights[left_col] + delta_weight)
+            .clamp(min_weight, pair_total - min_weight);
+        let new_right = pair_total - new_left;
+        self.column_weights[left_col] = new_left;
+        self.column_weights[left_col + 1] = new_right;
+    }
+
+    pub fn resize_rows(&mut self, col: usize, top_row: usize, delta_weight: f32) {
+        if !delta_weight.is_finite() {
+            return;
+        }
+        let mut indices: Vec<usize> = self
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.column == col)
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by_key(|&i| self.widgets[i].order);
+
+        if top_row + 1 >= indices.len() {
+            return;
+        }
+
+        let total_sum: f32 = indices.iter().map(|&i| self.widgets[i].height_weight).sum();
+        let min_weight = (total_sum * 0.16).max(12.0);
+        let i_top = indices[top_row];
+        let i_bot = indices[top_row + 1];
+        let pair_total = self.widgets[i_top].height_weight + self.widgets[i_bot].height_weight;
+        if pair_total <= min_weight * 2.0 {
+            return;
+        }
+
+        let new_top =
+            (self.widgets[i_top].height_weight + delta_weight).clamp(min_weight, pair_total - min_weight);
+        let new_bot = pair_total - new_top;
+        self.widgets[i_top].height_weight = new_top;
+        self.widgets[i_bot].height_weight = new_bot;
+    }
+
+    pub fn equalize_all_columns(&mut self) {
+        self.normalize();
+        let count = self.column_weights.len();
+        if count == 0 {
+            return;
+        }
+        let share = 100.0 / count as f32;
+        for w in &mut self.column_weights {
+            *w = share;
+        }
+    }
+
+    pub fn equalize_column_rows(&mut self, col: usize) {
+        self.normalize();
+        let count = self.widgets.iter().filter(|w| w.column == col).count();
+        if count == 0 {
+            return;
+        }
+        let share = 100.0 / count as f32;
+        for w in &mut self.widgets {
+            if w.column == col {
+                w.height_weight = share;
+            }
+        }
+    }
+
+    /// Moves `kind` to `target` (either inserting into a new column or stacking inside an existing column).
+    pub fn drop_widget(&mut self, kind: WidgetKind, target: DropTarget) {
+        self.normalize();
+        let Some(src_idx) = self.widgets.iter().position(|w| w.kind == kind) else {
+            return;
+        };
+        let src_col = self.widgets[src_idx].column;
+        let src_order = self.widgets[src_idx].order;
+
+        match target {
+            DropTarget::NewColumn(insert_col) => {
+                let siblings_in_src = self.widgets.iter().filter(|w| w.column == src_col).count();
+                if siblings_in_src == 1 && (insert_col == src_col || insert_col == src_col + 1) {
+                    return;
+                }
+
+                // Shift existing columns >= insert_col right by 1, and insert a weight slot
+                for w in &mut self.widgets {
+                    if w.column >= insert_col {
+                        w.column += 1;
+                    }
+                }
+                let idx_clamped = insert_col.min(self.column_weights.len());
+                self.column_weights.insert(idx_clamped, 33.3);
+
+                if let Some(pos) = self.widgets.iter().position(|w| w.kind == kind) {
+                    self.widgets[pos].column = insert_col;
+                    self.widgets[pos].order = 0;
+                    self.widgets[pos].height_weight = 100.0;
+                }
+            }
+            DropTarget::InsertInColumn { col, order } => {
+                if src_col == col && (order == src_order || order == src_order + 1) {
+                    return;
+                }
+
+                let mut target_order = order;
+                if src_col == col && src_order < target_order {
+                    target_order = target_order.saturating_sub(1);
+                }
+
+                // Renumber widgets in target column excluding `kind`
+                let mut col_indices: Vec<usize> = self
+                    .widgets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.column == col && w.kind != kind)
+                    .map(|(i, _)| i)
+                    .collect();
+                col_indices.sort_by_key(|&i| self.widgets[i].order);
+
+                let insert_at = target_order.min(col_indices.len());
+                for (pos, &w_idx) in col_indices.iter().enumerate() {
+                    let mapped = if pos >= insert_at { pos + 1 } else { pos };
+                    self.widgets[w_idx].order = mapped;
+                }
+
+                self.widgets[src_idx].column = col;
+                self.widgets[src_idx].order = insert_at;
+                self.widgets[src_idx].height_weight = 50.0;
+            }
+        }
+
+        self.normalize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,14 +489,16 @@ pub struct WindowPlacement {
     pub height: f32,
     #[serde(default)]
     pub fullscreen: bool,
+    #[serde(default)]
+    pub display_mode: DisplayMode,
 }
 
 fn default_width() -> f32 {
-    1280.0
+    1920.0
 }
 
 fn default_height() -> f32 {
-    360.0
+    540.0
 }
 
 impl Default for WindowPlacement {
@@ -64,6 +509,38 @@ impl Default for WindowPlacement {
             width: default_width(),
             height: default_height(),
             fullscreen: false,
+            display_mode: DisplayMode::Windowed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsWindowPlacement {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default = "default_settings_width")]
+    pub width: f32,
+    #[serde(default = "default_settings_height")]
+    pub height: f32,
+}
+
+fn default_settings_width() -> f32 {
+    880.0
+}
+
+fn default_settings_height() -> f32 {
+    660.0
+}
+
+impl Default for SettingsWindowPlacement {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: default_settings_width(),
+            height: default_settings_height(),
         }
     }
 }
@@ -71,25 +548,27 @@ impl Default for WindowPlacement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
+    pub config_version: u32,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default)]
     pub clock_format: ClockFormat,
-    #[serde(default = "default_true")]
-    pub show_seconds: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default = "default_interval_ms")]
     pub telemetry_interval_ms: u64,
     #[serde(default)]
     pub window: WindowPlacement,
+    #[serde(default)]
+    pub settings_window: SettingsWindowPlacement,
+    #[serde(default)]
+    pub layout: DashboardLayout,
     #[serde(default = "default_launchers")]
     pub launchers: Vec<LauncherItem>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_interval_ms() -> u64 {
-    1000
+    5000
 }
 
 fn default_launchers() -> Vec<LauncherItem> {
@@ -101,7 +580,7 @@ fn default_launchers() -> Vec<LauncherItem> {
             target: "wt.exe".to_string(),
             args: None,
             badge: Some("TERM".to_string()),
-            accent: Some("#38BDF8".to_string()),
+            accent: Some("#3B82F6".to_string()),
         },
         LauncherItem {
             id: "browser".to_string(),
@@ -110,7 +589,7 @@ fn default_launchers() -> Vec<LauncherItem> {
             target: "https://google.com".to_string(),
             args: None,
             badge: Some("WEB".to_string()),
-            accent: Some("#818CF8".to_string()),
+            accent: Some("#6366F1".to_string()),
         },
         LauncherItem {
             id: "taskmgr".to_string(),
@@ -119,7 +598,7 @@ fn default_launchers() -> Vec<LauncherItem> {
             target: "taskmgr.exe".to_string(),
             args: None,
             badge: Some("SYS".to_string()),
-            accent: Some("#34D399".to_string()),
+            accent: Some("#10B981".to_string()),
         },
         LauncherItem {
             id: "calc".to_string(),
@@ -128,7 +607,7 @@ fn default_launchers() -> Vec<LauncherItem> {
             target: "calc.exe".to_string(),
             args: None,
             badge: Some("CALC".to_string()),
-            accent: Some("#FBBF24".to_string()),
+            accent: Some("#F59E0B".to_string()),
         },
     ]
 }
@@ -136,13 +615,37 @@ fn default_launchers() -> Vec<LauncherItem> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
+            theme_mode: ThemeMode::Dark,
             clock_format: ClockFormat::H24,
-            show_seconds: true,
             launch_at_startup: false,
             telemetry_interval_ms: default_interval_ms(),
             window: WindowPlacement::default(),
+            settings_window: SettingsWindowPlacement::default(),
+            layout: DashboardLayout::default(),
             launchers: default_launchers(),
         }
+    }
+}
+
+impl AppConfig {
+    pub fn migrate_and_normalize(&mut self) -> bool {
+        let mut changed = false;
+        if self.config_version < 1 {
+            if self.telemetry_interval_ms == 1000 {
+                self.telemetry_interval_ms = default_interval_ms();
+            }
+            changed = true;
+        }
+        if self.config_version < 2 {
+            if self.window.fullscreen && self.window.display_mode == DisplayMode::Windowed {
+                self.window.display_mode = DisplayMode::Borderless;
+            }
+            self.config_version = CURRENT_CONFIG_VERSION;
+            changed = true;
+        }
+        self.layout.normalize();
+        changed
     }
 }
 
@@ -151,11 +654,23 @@ pub fn config_path() -> PathBuf {
     base.join("xeneon-dashboard").join("config.toml")
 }
 
+pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read config '{}': {e}", path.display()))?;
+    let mut cfg = toml::from_str::<AppConfig>(&raw)
+        .map_err(|e| format!("Failed to parse config '{}': {e}", path.display()))?;
+    cfg.migrate_and_normalize();
+    Ok(cfg)
+}
+
 pub fn load_or_create_config() -> (AppConfig, PathBuf) {
     let path = config_path();
     if path.exists() {
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<AppConfig>(&raw) {
+            if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
+                if cfg.migrate_and_normalize() {
+                    let _ = save_config(&cfg, &path);
+                }
                 return (cfg, path);
             }
         }
@@ -165,7 +680,7 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf) {
     (cfg, path)
 }
 
-pub fn save_config(cfg: &AppConfig, path: &PathBuf) -> Result<(), String> {
+pub fn save_config(cfg: &AppConfig, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
@@ -173,4 +688,103 @@ pub fn save_config(cfg: &AppConfig, path: &PathBuf) -> Result<(), String> {
         toml::to_string_pretty(cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
     fs::write(path, content).map_err(|e| format!("Failed to write config: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_move_and_split_normalizes_cleanly() {
+        let mut layout = DashboardLayout::default();
+        assert_eq!(layout.columns().len(), 3);
+
+        // Move Clock down to swap with Volume
+        layout.move_widget(WidgetKind::Clock, MoveDirection::Down);
+        let cols = layout.columns();
+        assert_eq!(cols[0].2[0].kind, WidgetKind::Volume);
+        assert_eq!(cols[0].2[1].kind, WidgetKind::Clock);
+
+        // Move Clock left from col 0 splits it into a new leftmost column
+        layout.move_widget(WidgetKind::Clock, MoveDirection::Left);
+        let cols = layout.columns();
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0].2[0].kind, WidgetKind::Clock);
+        assert_eq!(cols[1].2[0].kind, WidgetKind::Volume);
+
+        // Move Volume right merges it into Telemetry's column and compacts columns back to 3
+        layout.move_widget(WidgetKind::Volume, MoveDirection::Right);
+        let cols = layout.columns();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[1].2.len(), 2);
+    }
+
+    #[test]
+    fn layout_resize_preserves_totals_and_clamps_minimums() {
+        let mut layout = DashboardLayout::default();
+        let initial_sum: f32 = layout.column_weights.iter().sum();
+
+        layout.resize_columns(0, 500.0);
+        let after_sum: f32 = layout.column_weights.iter().sum();
+        assert!((initial_sum - after_sum).abs() < 1e-3);
+        assert!(layout.column_weights[1] >= initial_sum * 0.14 - 1e-3);
+
+        layout.resize_rows(0, 0, -500.0);
+        let col0 = &layout.columns()[0].2;
+        assert!(col0[0].height_weight >= 16.0 - 1e-3);
+        assert!((col0[0].height_weight + col0[1].height_weight - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn config_v0_migrates_1000ms_to_5000ms_and_defaults_to_dark_mode() {
+        let old_toml = r#"
+clock_format = "h12"
+show_seconds = true
+telemetry_interval_ms = 1000
+"#;
+        let mut cfg: AppConfig = toml::from_str(old_toml).expect("parse legacy config");
+        assert_eq!(cfg.theme_mode, ThemeMode::Dark);
+        assert!(cfg.migrate_and_normalize());
+        assert_eq!(cfg.telemetry_interval_ms, 5000);
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+    }
+
+    #[test]
+    fn layout_drop_and_equalize_work_cleanly() {
+        let mut layout = DashboardLayout::default();
+        layout.resize_columns(0, 20.0);
+        layout.resize_rows(0, 0, 25.0);
+
+        layout.equalize_all_columns();
+        for w in &layout.column_weights {
+            assert!((*w - (100.0 / 3.0)).abs() < 1e-3);
+        }
+
+        layout.equalize_column_rows(0);
+        let col0 = &layout.columns()[0].2;
+        assert!((col0[0].height_weight - 50.0).abs() < 1e-3);
+        assert!((col0[1].height_weight - 50.0).abs() < 1e-3);
+
+        // Drop standalone Telemetry into a new leftmost column (reorders to col 0; still 3 columns)
+        layout.drop_widget(WidgetKind::Telemetry, DropTarget::NewColumn(0));
+        let cols = layout.columns();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].2[0].kind, WidgetKind::Telemetry);
+
+        // Split Clock out of col 1 ([Clock, Volume]) into a new leftmost column -> 4 columns
+        layout.drop_widget(WidgetKind::Clock, DropTarget::NewColumn(0));
+        let cols = layout.columns();
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0].2[0].kind, WidgetKind::Clock);
+
+        // Drop Telemetry under Clock in col 0 -> merges back to 3 columns
+        layout.drop_widget(
+            WidgetKind::Telemetry,
+            DropTarget::InsertInColumn { col: 0, order: 1 },
+        );
+        let cols = layout.columns();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].2.len(), 2);
+        assert_eq!(cols[0].2[1].kind, WidgetKind::Telemetry);
+    }
 }

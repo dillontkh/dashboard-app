@@ -1,0 +1,1048 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local};
+use iced::futures::SinkExt;
+use iced::{Point, Size, Subscription, Task, Theme, window};
+use notify::{EventKind, RecursiveMode, Watcher};
+
+use crate::config::{
+    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, load_config_from_path,
+    save_config,
+};
+use crate::theme;
+use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, WindowStatus};
+use crate::ui::{self, DashboardViewModel, SettingsTab, UiMessage};
+use crate::win;
+use crate::win::audio::AudioController;
+use crate::win::telemetry::TelemetryCollector;
+use crate::win::tray::TrayManager;
+
+const SELF_SAVE_IGNORE_WINDOW: Duration = Duration::from_millis(600);
+const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+const VOLUME_POLL_SUPPRESS_WINDOW: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Ui(UiMessage),
+    ClockTick(DateTime<Local>),
+    TelemetryTick,
+    TelemetrySampled(TelemetrySnapshot),
+    AudioTick,
+    AudioUpdated(AudioState),
+    TrayPoll,
+    WindowEvent(window::Id, window::Event),
+    WindowOpened,
+    WindowBehaviorSynced(WindowStatus),
+    ConfigFileChanged,
+    CommandCompleted(Result<Option<String>, String>),
+    AudioDeviceSwitched(Result<AudioState, String>),
+}
+
+pub struct DashboardApp {
+    config: AppConfig,
+    draft_config: AppConfig,
+    config_path: PathBuf,
+    config_path_str: String,
+    last_self_save: Option<Instant>,
+    pending_placement_save: Option<Instant>,
+    last_volume_interaction: Option<Instant>,
+    telemetry_collector: Arc<Mutex<TelemetryCollector>>,
+    telemetry: TelemetrySnapshot,
+    audio_ctrl: AudioController,
+    audio: AudioState,
+    tray: Option<TrayManager>,
+    dashboard_id: window::Id,
+    settings_id: Option<window::Id>,
+    dashboard_size: Size,
+    window_status: WindowStatus,
+    display_mode: DisplayMode,
+    edit_mode: bool,
+    settings_tab: SettingsTab,
+    interval_input: String,
+    status_banner: Option<String>,
+    now: DateTime<Local>,
+    telemetry_in_flight: bool,
+    audio_in_flight: bool,
+}
+
+fn app_window_icon() -> Option<window::Icon> {
+    window::icon::from_rgba(win::tray::generate_tray_icon_rgba(), 32, 32).ok()
+}
+
+fn dashboard_window_settings(cfg: &AppConfig) -> window::Settings {
+    let position = match (cfg.window.x, cfg.window.y) {
+        (Some(x), Some(y)) => window::Position::Specific(Point::new(x as f32, y as f32)),
+        _ => window::Position::Default,
+    };
+
+    window::Settings {
+        size: Size::new(cfg.window.width.max(720.0), cfg.window.height.max(280.0)),
+        position,
+        min_size: Some(Size::new(720.0, 280.0)),
+        icon: app_window_icon(),
+        ..window::Settings::default()
+    }
+}
+
+fn settings_window_settings(cfg: &AppConfig) -> window::Settings {
+    let w = cfg.settings_window.width.max(680.0);
+    let h = cfg.settings_window.height.max(500.0);
+
+    let position = match (cfg.settings_window.x, cfg.settings_window.y) {
+        (Some(x), Some(y)) => window::Position::Specific(Point::new(x as f32, y as f32)),
+        _ => match win::window_ctrl::primary_monitor_centered_position(w, h) {
+            Some((x, y)) => window::Position::Specific(Point::new(x, y)),
+            None => window::Position::Centered,
+        },
+    };
+
+    window::Settings {
+        size: Size::new(w, h),
+        position,
+        min_size: Some(Size::new(680.0, 500.0)),
+        icon: app_window_icon(),
+        ..window::Settings::default()
+    }
+}
+
+fn iced_mode_for_display_mode(mode: DisplayMode) -> window::Mode {
+    match mode {
+        DisplayMode::Windowed => window::Mode::Windowed,
+        DisplayMode::Borderless | DisplayMode::Fullscreen => window::Mode::Fullscreen,
+    }
+}
+
+impl DashboardApp {
+    pub fn new(mut config: AppConfig, config_path: PathBuf) -> (Self, Task<Message>) {
+        let startup_enabled = win::window_ctrl::is_startup_enabled();
+        config.launch_at_startup = startup_enabled;
+        config.layout.normalize();
+        let draft_config = config.clone();
+        let interval_input = config.telemetry_interval_ms.to_string();
+        let display_mode = config.window.display_mode;
+        let initial_size = Size::new(
+            config.window.width.max(720.0),
+            config.window.height.max(280.0),
+        );
+
+        let (dashboard_id, open_dashboard_task) =
+            window::open(dashboard_window_settings(&config));
+
+        let (tray, tray_warning) = match TrayManager::new() {
+            Ok(manager) => {
+                manager.update_display_mode(display_mode);
+                (Some(manager), None)
+            }
+            Err(err) => (None, Some(format!("Tray unavailable: {err}"))),
+        };
+
+        let mut app = Self {
+            config,
+            draft_config,
+            config_path_str: config_path.to_string_lossy().into_owned(),
+            config_path,
+            last_self_save: None,
+            pending_placement_save: None,
+            last_volume_interaction: None,
+            telemetry_collector: Arc::new(Mutex::new(TelemetryCollector::new())),
+            telemetry: TelemetrySnapshot::default(),
+            audio_ctrl: AudioController::new(),
+            audio: AudioState::default(),
+            tray,
+            dashboard_id,
+            settings_id: None,
+            dashboard_size: initial_size,
+            window_status: WindowStatus {
+                display_mode,
+                ..WindowStatus::default()
+            },
+            display_mode,
+            edit_mode: false,
+            settings_tab: SettingsTab::default(),
+            interval_input,
+            status_banner: tray_warning,
+            now: Local::now(),
+            telemetry_in_flight: false,
+            audio_in_flight: false,
+        };
+
+        let initial_tasks = Task::batch([
+            open_dashboard_task.map(|_| Message::WindowOpened),
+            app.spawn_telemetry_sample(),
+            app.spawn_audio_poll(),
+        ]);
+
+        (app, initial_tasks)
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        has_unsaved_settings(&self.config, &self.draft_config, &self.interval_input)
+    }
+
+    pub fn title(&self, id: window::Id) -> String {
+        if Some(id) == self.settings_id {
+            String::from("Xeneon Dashboard — Settings")
+        } else {
+            String::from("Xeneon Dashboard")
+        }
+    }
+
+    pub fn theme(&self, _id: window::Id) -> Theme {
+        theme::app_theme(self.draft_config.theme_mode)
+    }
+
+    pub fn view(&self, id: window::Id) -> iced::Element<'_, Message> {
+        if Some(id) == self.settings_id {
+            return ui::view_settings(
+                &self.draft_config,
+                &self.window_status,
+                self.edit_mode,
+                self.has_unsaved_changes(),
+                self.settings_tab,
+                &self.interval_input,
+                &self.config_path_str,
+                self.status_banner.as_deref(),
+            )
+            .map(Message::Ui);
+        }
+
+        let vm = DashboardViewModel {
+            config: &self.draft_config,
+            telemetry: &self.telemetry,
+            audio: &self.audio,
+            window_size: self.dashboard_size,
+            edit_mode: self.edit_mode,
+            now: self.now,
+        };
+
+        ui::view_dashboard(vm).map(Message::Ui)
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let telemetry_ms = self.draft_config.telemetry_interval_ms.clamp(250, 60_000);
+
+        let mut subs = vec![
+            iced::time::every(Duration::from_millis(500))
+                .map(|_| Message::ClockTick(Local::now())),
+            iced::time::every(Duration::from_millis(telemetry_ms))
+                .map(|_| Message::TelemetryTick),
+            iced::time::every(Duration::from_millis(1500)).map(|_| Message::AudioTick),
+            iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
+            Subscription::run_with_id(
+                ("config-watcher", self.config_path.clone()),
+                config_watcher_stream(self.config_path.clone()),
+            ),
+        ];
+
+        if self.tray.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(150)).map(|_| Message::TrayPoll),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Ui(ui_msg) => self.handle_ui_message(ui_msg),
+
+            Message::ClockTick(now) => {
+                self.now = now;
+                if let Some(dirty_since) = self.pending_placement_save {
+                    if dirty_since.elapsed() >= PLACEMENT_SAVE_DEBOUNCE {
+                        self.pending_placement_save = None;
+                        self.save_window_placement_to_disk();
+                    }
+                }
+                if self.display_mode != DisplayMode::Windowed {
+                    return maintain_display_task(self.dashboard_id, self.display_mode);
+                }
+                Task::none()
+            }
+
+            Message::TelemetryTick => self.spawn_telemetry_sample(),
+
+            Message::TelemetrySampled(snapshot) => {
+                self.telemetry_in_flight = false;
+                self.telemetry = snapshot;
+                Task::none()
+            }
+
+            Message::AudioTick => self.spawn_audio_poll(),
+
+            Message::AudioUpdated(mut audio) => {
+                self.audio_in_flight = false;
+                if let Some(last_vol) = self.last_volume_interaction {
+                    if last_vol.elapsed() < VOLUME_POLL_SUPPRESS_WINDOW {
+                        audio.master_volume = self.audio.master_volume;
+                        audio.is_muted = self.audio.is_muted;
+                    }
+                }
+                self.audio = audio;
+                Task::none()
+            }
+
+            Message::TrayPoll => self.poll_tray_commands(),
+
+            Message::WindowEvent(id, event) => self.handle_window_event(id, event),
+
+            Message::WindowOpened => Task::none(),
+
+            Message::WindowBehaviorSynced(status) => {
+                self.window_status = status;
+                Task::none()
+            }
+
+            Message::ConfigFileChanged => {
+                if should_ignore_watcher_event(self.last_self_save, Instant::now()) {
+                    return Task::none();
+                }
+                self.reload_config_from_disk("Reloaded config.toml from disk")
+            }
+
+            Message::CommandCompleted(result) => {
+                match result {
+                    Ok(Some(msg)) => self.status_banner = Some(msg),
+                    Ok(None) => {}
+                    Err(err) => self.status_banner = Some(err),
+                }
+                Task::none()
+            }
+
+            Message::AudioDeviceSwitched(result) => {
+                self.audio_ctrl.invalidate_cache();
+                match result {
+                    Ok(state) => self.audio = state,
+                    Err(err) => self.status_banner = Some(err),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_ui_message(&mut self, msg: UiMessage) -> Task<Message> {
+        match msg {
+            UiMessage::SetDisplayMode(mode) => self.apply_display_mode(mode),
+
+            UiMessage::ToggleEditMode => {
+                self.edit_mode = !self.edit_mode;
+                Task::none()
+            }
+
+            UiMessage::ReloadConfig => self.reload_config_from_disk("Config reloaded from disk"),
+
+            UiMessage::VolumeChanged(level) => {
+                let clamped = level.clamp(0.0, 1.0);
+                self.audio.master_volume = clamped;
+                self.last_volume_interaction = Some(Instant::now());
+                self.audio_ctrl.set_volume(clamped);
+                Task::none()
+            }
+
+            UiMessage::VolumeDragEnded => {
+                self.last_volume_interaction = Some(Instant::now());
+                self.audio_ctrl.set_volume(self.audio.master_volume);
+                Task::none()
+            }
+
+            UiMessage::ToggleMute => {
+                let next_muted = !self.audio.is_muted;
+                self.audio.is_muted = next_muted;
+                self.last_volume_interaction = Some(Instant::now());
+                self.audio_ctrl.set_mute(next_muted);
+                Task::none()
+            }
+
+            UiMessage::SelectPlaybackDevice(id) | UiMessage::SelectRecordingDevice(id) => {
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            win::audio::set_default_audio_device(&id)?;
+                            Ok(win::audio::get_audio_state())
+                        })
+                        .await
+                        .map_err(|e| format!("Audio switch task failed: {e}"))?
+                    },
+                    Message::AudioDeviceSwitched,
+                )
+            }
+
+            UiMessage::LaunchItem(id) => {
+                let Some(item) = find_launcher_by_id(&self.draft_config.launchers, &id).cloned()
+                else {
+                    self.status_banner = Some(format!("Launcher '{id}' not found"));
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || win::launcher::execute_launcher(&item))
+                            .await
+                            .map_err(|e| format!("Launcher task failed: {e}"))?
+                            .map(|()| None)
+                    },
+                    Message::CommandCompleted,
+                )
+            }
+
+            UiMessage::MoveWidget(kind, dir) => {
+                self.draft_config.layout.move_widget(kind, dir);
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::DropWidget { kind, target } => {
+                self.draft_config.layout.drop_widget(kind, target);
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::ResizeColumns { left_col, delta_px } => {
+                let sum_weights: f32 = self.draft_config.layout.column_weights.iter().sum();
+                let usable_w = (self.dashboard_size.width - 40.0).max(200.0);
+                let delta_weight = delta_px * (sum_weights / usable_w);
+                self.draft_config
+                    .layout
+                    .resize_columns(left_col, delta_weight);
+                Task::none()
+            }
+
+            UiMessage::ResizeRows {
+                col,
+                top_row,
+                delta_px,
+            } => {
+                let row_sum: f32 = self
+                    .draft_config
+                    .layout
+                    .widgets
+                    .iter()
+                    .filter(|w| w.column == col)
+                    .map(|w| w.height_weight)
+                    .sum();
+                let usable_h = (self.dashboard_size.height - 40.0).max(160.0);
+                let delta_weight = delta_px * (row_sum / usable_h);
+                self.draft_config
+                    .layout
+                    .resize_rows(col, top_row, delta_weight);
+                Task::none()
+            }
+
+            UiMessage::ResetColumnSizes => {
+                self.draft_config.layout.equalize_all_columns();
+                self.config.layout = self.draft_config.layout.clone();
+                self.save_window_placement_to_disk();
+                Task::none()
+            }
+
+            UiMessage::ResetRowSizes(col) => {
+                self.draft_config.layout.equalize_column_rows(col);
+                self.config.layout = self.draft_config.layout.clone();
+                self.save_window_placement_to_disk();
+                Task::none()
+            }
+
+            UiMessage::CommitLayoutResize => {
+                self.config.layout = self.draft_config.layout.clone();
+                self.save_window_placement_to_disk();
+                Task::none()
+            }
+
+            UiMessage::ResetLayout => {
+                self.draft_config.layout = DashboardLayout::default();
+                self.status_banner = Some("Default layout applied".to_string());
+                Task::none()
+            }
+
+            UiMessage::SwitchSettingsTab(tab) => {
+                self.settings_tab = tab;
+                Task::none()
+            }
+
+            UiMessage::SetThemeMode(mode) => {
+                self.draft_config.theme_mode = mode;
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::SetClockFormat(fmt) => {
+                self.draft_config.clock_format = fmt;
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::ToggleLaunchAtStartup(enabled) => {
+                self.draft_config.launch_at_startup = enabled;
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::SetTelemetryIntervalInput(raw) => {
+                self.interval_input = raw.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                if let Ok(parsed) = self.interval_input.parse::<u64>() {
+                    if parsed >= 250 {
+                        self.draft_config.telemetry_interval_ms = parsed.clamp(250, 60_000);
+                    }
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::AddLauncher => {
+                let id = next_launcher_id(&self.draft_config.launchers);
+                self.draft_config.launchers.push(LauncherItem {
+                    id,
+                    label: String::from("New Action"),
+                    kind: LauncherKind::App,
+                    target: String::new(),
+                    args: None,
+                    badge: None,
+                    accent: Some(String::from("#3B82F6")),
+                });
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::RemoveLauncher(idx) => {
+                if idx < self.draft_config.launchers.len() {
+                    self.draft_config.launchers.remove(idx);
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::UpdateLauncherLabel(idx, val) => {
+                if let Some(item) = self.draft_config.launchers.get_mut(idx) {
+                    item.label = val;
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::UpdateLauncherKind(idx, kind) => {
+                if let Some(item) = self.draft_config.launchers.get_mut(idx) {
+                    item.kind = kind;
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::UpdateLauncherTarget(idx, val) => {
+                if let Some(item) = self.draft_config.launchers.get_mut(idx) {
+                    item.target = val;
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::UpdateLauncherArgs(idx, val) => {
+                if let Some(item) = self.draft_config.launchers.get_mut(idx) {
+                    item.args = if val.is_empty() { None } else { Some(val) };
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::UpdateLauncherAccent(idx, val) => {
+                if let Some(item) = self.draft_config.launchers.get_mut(idx) {
+                    item.accent = if val.is_empty() { None } else { Some(val) };
+                }
+                self.status_banner = None;
+                Task::none()
+            }
+
+            UiMessage::RevertSettings => {
+                self.revert_draft();
+                Task::none()
+            }
+
+            UiMessage::SaveSettings => {
+                self.save_settings();
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_window_event(&mut self, id: window::Id, event: window::Event) -> Task<Message> {
+        if Some(id) == self.settings_id {
+            match event {
+                window::Event::Moved(pos) => {
+                    self.config.settings_window.x = Some(pos.x.round() as i32);
+                    self.config.settings_window.y = Some(pos.y.round() as i32);
+                    self.draft_config.settings_window = self.config.settings_window.clone();
+                    self.pending_placement_save = Some(Instant::now());
+                }
+                window::Event::Resized(size) => {
+                    self.config.settings_window.width = size.width.max(680.0);
+                    self.config.settings_window.height = size.height.max(500.0);
+                    self.draft_config.settings_window = self.config.settings_window.clone();
+                    self.pending_placement_save = Some(Instant::now());
+                }
+                window::Event::Closed => {
+                    self.settings_id = None;
+                    if self.pending_placement_save.take().is_some() {
+                        self.save_window_placement_to_disk();
+                    }
+                }
+                _ => {}
+            }
+            return Task::none();
+        }
+
+        if id != self.dashboard_id {
+            return Task::none();
+        }
+
+        match event {
+            window::Event::Opened { size, .. } => {
+                self.dashboard_size = size;
+                let sync_task = sync_window_task(id, self.display_mode);
+                let iced_mode = iced_mode_for_display_mode(self.display_mode);
+                if iced_mode != window::Mode::Windowed {
+                    window::change_mode(id, iced_mode).chain(sync_task)
+                } else {
+                    sync_task
+                }
+            }
+
+            window::Event::Moved(pos) => {
+                if self.display_mode == DisplayMode::Windowed {
+                    self.config.window.x = Some(pos.x.round() as i32);
+                    self.config.window.y = Some(pos.y.round() as i32);
+                    self.draft_config.window = self.config.window.clone();
+                    self.pending_placement_save = Some(Instant::now());
+                }
+                sync_window_task(id, self.display_mode)
+            }
+
+            window::Event::Resized(size) => {
+                self.dashboard_size = size;
+                if self.display_mode == DisplayMode::Windowed {
+                    self.config.window.width = size.width.max(720.0);
+                    self.config.window.height = size.height.max(280.0);
+                    self.draft_config.window = self.config.window.clone();
+                    self.pending_placement_save = Some(Instant::now());
+                }
+                sync_window_task(id, self.display_mode)
+            }
+
+            window::Event::Unfocused => {
+                if self.display_mode != DisplayMode::Windowed {
+                    maintain_display_task(id, self.display_mode)
+                } else {
+                    Task::none()
+                }
+            }
+
+            window::Event::Closed => {
+                if self.pending_placement_save.take().is_some() {
+                    self.save_window_placement_to_disk();
+                }
+                iced::exit()
+            }
+
+            _ => Task::none(),
+        }
+    }
+
+    fn poll_tray_commands(&mut self) -> Task<Message> {
+        let Some(tray) = &self.tray else {
+            return Task::none();
+        };
+        let cmds = tray.poll_commands();
+        if cmds.is_empty() {
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+        for cmd in cmds {
+            match cmd {
+                TrayCommand::OpenSettings => {
+                    tasks.push(self.open_or_focus_settings());
+                }
+                TrayCommand::ToggleEditMode => {
+                    self.edit_mode = !self.edit_mode;
+                }
+                TrayCommand::SetDisplayMode(mode) => {
+                    tasks.push(self.apply_display_mode(mode));
+                }
+                TrayCommand::ReloadConfig => {
+                    tasks.push(self.reload_config_from_disk("Config reloaded from tray"));
+                }
+                TrayCommand::Quit => {
+                    if self.pending_placement_save.take().is_some() {
+                        self.save_window_placement_to_disk();
+                    }
+                    return iced::exit();
+                }
+            }
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn open_or_focus_settings(&mut self) -> Task<Message> {
+        if let Some(settings_id) = self.settings_id {
+            return window::gain_focus(settings_id);
+        }
+
+        self.status_banner = None;
+        let (settings_id, open_task) = window::open(settings_window_settings(&self.config));
+        self.settings_id = Some(settings_id);
+        open_task.map(|_| Message::WindowOpened)
+    }
+
+    fn apply_display_mode(&mut self, mode: DisplayMode) -> Task<Message> {
+        self.display_mode = mode;
+        self.config.window.display_mode = mode;
+        self.config.window.fullscreen = mode != DisplayMode::Windowed;
+        self.draft_config.window.display_mode = mode;
+        self.draft_config.window.fullscreen = mode != DisplayMode::Windowed;
+        self.pending_placement_save = None;
+        self.save_window_placement_to_disk();
+
+        if let Some(tray) = &self.tray {
+            tray.update_display_mode(mode);
+        }
+
+        let iced_mode = iced_mode_for_display_mode(mode);
+        window::change_mode(self.dashboard_id, iced_mode)
+            .chain(sync_window_task(self.dashboard_id, mode))
+    }
+
+    fn spawn_telemetry_sample(&mut self) -> Task<Message> {
+        if self.telemetry_in_flight {
+            return Task::none();
+        }
+        self.telemetry_in_flight = true;
+        let collector = Arc::clone(&self.telemetry_collector);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || match collector.lock() {
+                    Ok(mut guard) => guard.sample(),
+                    Err(_) => TelemetrySnapshot::default(),
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::TelemetrySampled,
+        )
+    }
+
+    fn spawn_audio_poll(&mut self) -> Task<Message> {
+        if self.audio_in_flight {
+            return Task::none();
+        }
+        self.audio_in_flight = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(win::audio::get_audio_state)
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::AudioUpdated,
+        )
+    }
+
+    fn reload_config_from_disk(&mut self, success_banner: &str) -> Task<Message> {
+        match apply_reload_from_disk(
+            &mut self.config,
+            &mut self.draft_config,
+            &self.config_path,
+            win::window_ctrl::is_startup_enabled(),
+        ) {
+            Ok(new_mode) => {
+                self.interval_input = self.config.telemetry_interval_ms.to_string();
+                self.status_banner = Some(success_banner.to_string());
+                if self.display_mode != new_mode {
+                    self.display_mode = new_mode;
+                    if let Some(tray) = &self.tray {
+                        tray.update_display_mode(new_mode);
+                    }
+                    let iced_mode = iced_mode_for_display_mode(new_mode);
+                    return window::change_mode(self.dashboard_id, iced_mode)
+                        .chain(sync_window_task(self.dashboard_id, new_mode));
+                }
+            }
+            Err(err) => {
+                self.status_banner = Some(err);
+            }
+        }
+        Task::none()
+    }
+
+    fn revert_draft(&mut self) {
+        self.draft_config = self.config.clone();
+        self.interval_input = self.config.telemetry_interval_ms.to_string();
+        self.status_banner = Some("Reverted unsaved changes".to_string());
+    }
+
+    fn save_settings(&mut self) {
+        self.draft_config.window = self.config.window.clone();
+        self.draft_config.settings_window = self.config.settings_window.clone();
+
+        let parsed_interval = self
+            .interval_input
+            .parse::<u64>()
+            .unwrap_or(self.draft_config.telemetry_interval_ms);
+        let clamped_interval = parsed_interval.clamp(250, 60_000);
+        self.draft_config.telemetry_interval_ms = clamped_interval;
+        self.interval_input = clamped_interval.to_string();
+
+        for item in &mut self.draft_config.launchers {
+            item.label = item.label.trim().to_string();
+            item.target = item.target.trim().to_string();
+            item.args = item
+                .args
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            item.badge = item
+                .badge
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            item.accent = item
+                .accent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+
+        let startup_res = win::window_ctrl::set_startup_enabled(self.draft_config.launch_at_startup);
+        let save_res = save_config(&self.draft_config, &self.config_path);
+
+        match (startup_res, save_res) {
+            (Ok(()), Ok(())) => {
+                self.last_self_save = Some(Instant::now());
+                self.config = self.draft_config.clone();
+                self.status_banner = Some("Settings saved".to_string());
+            }
+            (Err(startup_err), Ok(())) => {
+                self.last_self_save = Some(Instant::now());
+                self.config = self.draft_config.clone();
+                self.status_banner = Some(format!("Saved, startup warning: {startup_err}"));
+            }
+            (_, Err(save_err)) => {
+                self.status_banner = Some(save_err);
+            }
+        }
+    }
+
+    fn save_window_placement_to_disk(&mut self) {
+        if save_config(&self.config, &self.config_path).is_ok() {
+            self.last_self_save = Some(Instant::now());
+        }
+    }
+}
+
+pub fn has_unsaved_settings(saved: &AppConfig, draft: &AppConfig, interval_input: &str) -> bool {
+    saved.theme_mode != draft.theme_mode
+        || saved.clock_format != draft.clock_format
+        || saved.launch_at_startup != draft.launch_at_startup
+        || saved.telemetry_interval_ms != draft.telemetry_interval_ms
+        || saved.layout != draft.layout
+        || saved.launchers != draft.launchers
+        || interval_input.trim() != saved.telemetry_interval_ms.to_string()
+}
+
+fn sync_window_task(id: window::Id, mode: DisplayMode) -> Task<Message> {
+    window::run_with_handle(id, move |handle| {
+        win::window_ctrl::sync_window_behavior(handle.as_raw(), mode)
+    })
+    .map(Message::WindowBehaviorSynced)
+}
+
+fn maintain_display_task(id: window::Id, mode: DisplayMode) -> Task<Message> {
+    window::run_with_handle(id, move |handle| {
+        win::window_ctrl::maintain_display_mode(handle.as_raw(), mode);
+    })
+    .discard()
+}
+
+pub fn find_launcher_by_id<'a>(
+    launchers: &'a [LauncherItem],
+    id: &str,
+) -> Option<&'a LauncherItem> {
+    launchers.iter().find(|item| item.id == id)
+}
+
+fn next_launcher_id(launchers: &[LauncherItem]) -> String {
+    let mut n = launchers.len() + 1;
+    loop {
+        let candidate = format!("launcher-{n}");
+        if !launchers.iter().any(|item| item.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn should_ignore_watcher_event(last_self_save: Option<Instant>, now: Instant) -> bool {
+    last_self_save
+        .map(|saved| now.saturating_duration_since(saved) < SELF_SAVE_IGNORE_WINDOW)
+        .unwrap_or(false)
+}
+
+pub fn apply_reload_from_disk(
+    config: &mut AppConfig,
+    draft_config: &mut AppConfig,
+    config_path: &Path,
+    startup_enabled: bool,
+) -> Result<DisplayMode, String> {
+    let mut loaded = load_config_from_path(config_path)?;
+    loaded.launch_at_startup = startup_enabled;
+    loaded.telemetry_interval_ms = loaded.telemetry_interval_ms.clamp(250, 60_000);
+    let mode = loaded.window.display_mode;
+    *draft_config = loaded.clone();
+    *config = loaded;
+    Ok(mode)
+}
+
+fn config_watcher_stream(config_path: PathBuf) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(8, move |mut output| async move {
+        let Some(watch_dir) = config_path.parent().map(Path::to_path_buf) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let target_name = config_path.file_name().map(|n| n.to_os_string());
+        let watched_file = config_path.clone();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let mut watcher =
+            match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(event) = res {
+                    let is_relevant = matches!(
+                        event.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                    );
+                    if !is_relevant {
+                        return;
+                    }
+                    let matches_target = event.paths.iter().any(|p| {
+                        p == &watched_file || p.file_name() == target_name.as_deref()
+                    });
+                    if matches_target {
+                        let _ = tx.send(());
+                    }
+                }
+            }) {
+                Ok(w) => w,
+                Err(_) => {
+                    std::future::pending::<()>().await;
+                    return;
+                }
+            };
+
+        if watcher.watch(&watch_dir, RecursiveMode::NonRecursive).is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        while rx.recv().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            while rx.try_recv().is_ok() {}
+            if output.send(Message::ConfigFileChanged).await.is_err() {
+                break;
+            }
+        }
+        drop(watcher);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ClockFormat, ThemeMode};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_config_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("xeneon_dashboard_test_{name}_{nanos}"))
+            .join("config.toml")
+    }
+
+    #[test]
+    fn reload_config_syncs_config_and_draft_and_rejects_invalid_toml() {
+        let path = unique_temp_config_path("reload");
+        let mut cfg = AppConfig::default();
+        cfg.theme_mode = ThemeMode::Light;
+        cfg.clock_format = ClockFormat::H12;
+        cfg.telemetry_interval_ms = 2000;
+        cfg.window.display_mode = DisplayMode::Fullscreen;
+        cfg.window.fullscreen = true;
+        save_config(&cfg, &path).expect("should write temp config");
+
+        let mut active = AppConfig::default();
+        let mut draft = AppConfig::default();
+        draft.telemetry_interval_ms = 500;
+
+        let mode = apply_reload_from_disk(&mut active, &mut draft, &path, true)
+            .expect("should reload valid config");
+
+        assert_eq!(mode, DisplayMode::Fullscreen);
+        assert_eq!(active.theme_mode, ThemeMode::Light);
+        assert_eq!(active.clock_format, ClockFormat::H12);
+        assert_eq!(active.telemetry_interval_ms, 2000);
+        assert!(active.launch_at_startup);
+        assert_eq!(active, draft);
+
+        fs::write(&path, "not = [valid toml").expect("should write broken toml");
+        let err = apply_reload_from_disk(&mut active, &mut draft, &path, false);
+        assert!(err.is_err());
+        assert_eq!(active.clock_format, ClockFormat::H12);
+        assert_eq!(draft.telemetry_interval_ms, 2000);
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn has_unsaved_settings_detects_draft_changes() {
+        let saved = AppConfig::default();
+        let mut draft = saved.clone();
+        assert!(!has_unsaved_settings(&saved, &draft, "5000"));
+
+        draft.clock_format = ClockFormat::H12;
+        assert!(has_unsaved_settings(&saved, &draft, "5000"));
+
+        draft.clock_format = ClockFormat::H24;
+        assert!(has_unsaved_settings(&saved, &draft, "2500"));
+    }
+
+    #[test]
+    fn watcher_ignores_events_within_self_save_debounce_window() {
+        let t0 = Instant::now();
+        assert!(should_ignore_watcher_event(
+            Some(t0),
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!should_ignore_watcher_event(
+            Some(t0),
+            t0 + Duration::from_millis(700)
+        ));
+        assert!(!should_ignore_watcher_event(None, t0));
+    }
+
+    #[test]
+    fn launcher_lookup_finds_matching_item_and_generates_unique_id() {
+        let cfg = AppConfig::default();
+        let found = find_launcher_by_id(&cfg.launchers, "terminal")
+            .expect("default config should contain terminal launcher");
+        assert_eq!(found.target, "wt.exe");
+        assert!(find_launcher_by_id(&cfg.launchers, "missing-id").is_none());
+
+        let next_id = next_launcher_id(&cfg.launchers);
+        assert!(!cfg.launchers.iter().any(|l| l.id == next_id));
+    }
+}
