@@ -1,12 +1,14 @@
 pub mod clock;
 pub mod icons;
 pub mod launcher;
+pub mod launcher_list;
 pub mod layout_editor;
 pub mod settings;
 pub mod telemetry;
 pub mod visualizer;
 pub mod volume;
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
@@ -42,7 +44,6 @@ pub enum UiMessage {
     VolumeDragEnded,
     ToggleMute,
     SelectPlaybackDevice(String),
-    SelectRecordingDevice(String),
     LaunchItem(String),
     MoveWidget(WidgetKind, MoveDirection),
     DropWidget { kind: WidgetKind, target: DropTarget },
@@ -59,7 +60,15 @@ pub enum UiMessage {
     SetTelemetryIntervalInput(String),
     AddLauncher,
     RemoveLauncher(usize),
-    MoveLauncher(usize, MoveDirection),
+    /// Move the launcher at `from` so it ends up at index `to` (drop target of a drag).
+    DropLauncher { from: usize, to: usize },
+    /// Collapse/expand a launcher card in settings. UI state only; not persisted.
+    ToggleLauncherExpanded(usize),
+    /// A launcher-card drag started (`true`) or ended. The app keeps the settings window
+    /// redrawing while slides are in flight.
+    LauncherDragActive(bool),
+    /// Scroll the launcher-card list to this absolute offset (auto-scroll during a drag).
+    LauncherListScrollTo(f32),
     UpdateLauncherLabel(usize, String),
     UpdateLauncherKind(usize, LauncherKind),
     UpdateLauncherTarget(usize, String),
@@ -485,6 +494,7 @@ pub fn view_settings<'a>(
     edit_mode: bool,
     has_unsaved: bool,
     active_tab: SettingsTab,
+    expanded_launcher_ids: &'a HashSet<String>,
     interval_input: &'a str,
     config_path_str: &'a str,
     status_banner: Option<&'a str>,
@@ -495,6 +505,7 @@ pub fn view_settings<'a>(
         edit_mode,
         has_unsaved,
         active_tab,
+        expanded_launcher_ids,
         interval_input,
         config_path_str,
         status_banner,

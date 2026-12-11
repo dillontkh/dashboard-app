@@ -1,17 +1,16 @@
+use std::collections::HashSet;
 use std::fmt;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, Space, text, text_input, toggler,
 };
-use iced::{Background, Element, Length};
+use iced::{Background, Color, Element, Length, Theme};
 
-use crate::config::{
-    AppConfig, ClockFormat, DisplayMode, LauncherItem, LauncherKind, MoveDirection, ThemeMode,
-};
+use crate::config::{AppConfig, ClockFormat, DisplayMode, LauncherItem, LauncherKind, ThemeMode};
 use crate::theme::{self, AppPalette};
 use crate::types::WindowStatus;
-use crate::ui::{SettingsTab, UiMessage, icons, layout_editor};
+use crate::ui::{SettingsTab, UiMessage, icons, launcher_list, layout_editor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KindOption(LauncherKind);
@@ -31,6 +30,9 @@ const KIND_OPTIONS: [KindOption; 3] = [
     KindOption(LauncherKind::Url),
     KindOption(LauncherKind::Command),
 ];
+
+/// Vertical gap between launcher cards in the Settings list.
+const LAUNCHER_CARD_GAP: f32 = 12.0;
 
 fn hairline(palette: AppPalette) -> Element<'static, UiMessage> {
     container(Space::new(Length::Fill, 1.0))
@@ -176,42 +178,118 @@ fn setting_row<'a>(
     .into()
 }
 
-fn launcher_reorder_button<'a>(
-    icon: iced::widget::svg::Svg<'a>,
-    enabled: bool,
-    message: UiMessage,
-    palette: AppPalette,
+/// Height of a single-line text cell in a launcher card header.
+const HEADER_LINE_HEIGHT: f32 = 20.0;
+/// Max characters of the collapsed-card hint / drag ghost before ellipsizing.
+const SHORT_TARGET_CHARS: usize = 28;
+
+/// Single-line, clipped text cell.
+///
+/// iced 0.13's wgpu text pipeline ignores `Wrapping::None` (long strings still word-wrap),
+/// so instead the cell is pinned to one line height and clipped: overflow is cut off and
+/// the header keeps a predictable height for the drag hit-test.
+fn clipped_text<'a>(
+    content: String,
+    size: f32,
+    color: Color,
+    weight: iced::font::Weight,
+    width: Length,
 ) -> Element<'a, UiMessage> {
-    let mut btn = button(
+    container(
+        text(content)
+            .size(size)
+            .color(color)
+            .font(theme::font_weight(weight)),
+    )
+    .width(width)
+    .height(Length::Fixed(HEADER_LINE_HEIGHT))
+    .align_y(Vertical::Top)
+    .clip(true)
+    .into()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}\u{2026}")
+    }
+}
+
+/// Compact description of what a collapsed card launches, e.g. `App · Spotify.exe`
+/// or `URL · github.com`.
+fn launcher_summary(item: &LauncherItem) -> String {
+    let kind = KindOption(item.kind).to_string();
+    let raw = item.target.trim();
+    if raw.is_empty() {
+        return kind;
+    }
+
+    let first_token = raw.split_whitespace().next().unwrap_or(raw);
+    let short = match item.kind {
+        // Keep just the host.
+        LauncherKind::Url => first_token
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(first_token),
+        // Keep just the file name of the executable / first word of the command.
+        _ => first_token.rsplit(['\\', '/']).next().unwrap_or(first_token),
+    };
+    format!("{kind} \u{2022} {}", truncate_chars(short, SHORT_TARGET_CHARS))
+}
+
+fn launcher_display_label(item: &LauncherItem) -> &str {
+    if item.label.trim().is_empty() {
+        "Untitled"
+    } else {
+        item.label.as_str()
+    }
+}
+
+fn launcher_accent(item: &LauncherItem, palette: AppPalette) -> Color {
+    item.accent
+        .as_deref()
+        .and_then(theme::parse_hex_color)
+        .unwrap_or(palette.accent_blue)
+}
+
+fn icon_button<'a>(
+    icon: iced::widget::svg::Svg<'a>,
+    message: UiMessage,
+    style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
+) -> Element<'a, UiMessage> {
+    button(
         container(icon)
+            .width(Length::Fill)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )
-    .padding([5, 9])
-    .height(Length::Fixed(32.0))
-    .style(theme::icon_ghost_button_style(palette));
-
-    if enabled {
-        btn = btn.on_press(message);
-    }
-
-    btn.into()
+    .width(Length::Fixed(launcher_list::HEADER_HEIGHT))
+    .height(Length::Fixed(launcher_list::HEADER_HEIGHT))
+    .style(style)
+    .on_press(message)
+    .into()
 }
 
-fn launcher_editor_row<'a>(
+/// One launcher in the Settings list. The grip at the left is the drag handle; the rest
+/// of the card toggles collapse (see [`launcher_list`]). The handle and header geometry
+/// must stay in sync with the `CARD_PADDING` / `HEADER_HEIGHT` / `HANDLE_WIDTH` constants
+/// declared there.
+fn launcher_card<'a>(
     index: usize,
-    total: usize,
     item: &'a LauncherItem,
+    expanded: bool,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
-    let swatch_color = item
-        .accent
-        .as_deref()
-        .and_then(theme::parse_hex_color)
-        .unwrap_or(palette.accent_blue);
+    let accent = launcher_accent(item, palette);
+    let label = launcher_display_label(item);
 
     let swatch = container(Space::new(14, 14)).style(move |_| container::Style {
-        background: Some(iced::Background::Color(swatch_color)),
+        background: Some(iced::Background::Color(accent)),
         border: iced::Border {
             color: palette.border_strong,
             width: 1.0,
@@ -220,119 +298,136 @@ fn launcher_editor_row<'a>(
         ..Default::default()
     });
 
-    let header = row![
+    let handle = container(icons::grip(16.0, palette.text_secondary))
+        .width(Length::Fixed(launcher_list::HANDLE_WIDTH))
+        .height(Length::Fixed(launcher_list::HEADER_HEIGHT))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
+
+    let mut header = row![
+        handle,
         swatch,
-        text(format!(
-            "{}",
-            if item.label.trim().is_empty() {
-                "Untitled"
-            } else {
-                item.label.as_str()
-            }
-        ))
-        .size(15)
-        .color(palette.text_primary)
-        .font(theme::font_weight(iced::font::Weight::Semibold)),
-        Space::with_width(Length::Fill),
-        launcher_reorder_button(
-            icons::chevron_up(14.0, palette.text_primary),
-            index > 0,
-            UiMessage::MoveLauncher(index, MoveDirection::Up),
-            palette,
+        clipped_text(
+            label.to_string(),
+            15.0,
+            palette.text_primary,
+            iced::font::Weight::Semibold,
+            Length::FillPortion(1),
         ),
-        launcher_reorder_button(
-            icons::chevron_down(14.0, palette.text_primary),
-            index + 1 < total,
-            UiMessage::MoveLauncher(index, MoveDirection::Down),
-            palette,
-        ),
-        button(
-            container(
-                text("Remove")
-                    .size(13)
-                    .font(theme::font_weight(iced::font::Weight::Medium)),
-            )
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center),
-        )
-        .padding([5, 12])
-        .height(Length::Fixed(32.0))
-        .style(theme::danger_button_style(palette))
-        .on_press(UiMessage::RemoveLauncher(index)),
     ]
     .spacing(10)
     .align_y(Vertical::Center);
 
-    let row_one = row![
-        column![
-            text("Label").size(12).color(palette.text_muted),
-            text_input("Display label", &item.label)
-                .on_input(move |v| UiMessage::UpdateLauncherLabel(index, v))
-                .padding([8, 10])
-                .size(14)
-                .style(theme::text_input_style(palette)),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(3)),
-        column![
-            text("Kind").size(12).color(palette.text_muted),
-            pick_list(
-                KIND_OPTIONS.as_slice(),
-                Some(KindOption(item.kind)),
-                move |opt| UiMessage::UpdateLauncherKind(index, opt.0),
-            )
-            .text_size(14)
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(theme::device_pick_list_style(palette))
-            .menu_style(theme::device_menu_style(palette)),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(2)),
-        column![
-            text("Accent").size(12).color(palette.text_muted),
-            text_input("#3B82F6", item.accent.as_deref().unwrap_or(""))
-                .on_input(move |v| UiMessage::UpdateLauncherAccent(index, v))
-                .padding([8, 10])
-                .size(14)
-                .style(theme::text_input_style(palette)),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(2)),
-    ]
-    .spacing(10);
+    if !expanded {
+        header = header.push(clipped_text(
+            launcher_summary(item),
+            13.0,
+            palette.text_muted,
+            iced::font::Weight::Medium,
+            Length::FillPortion(2),
+        ));
+    }
 
-    let row_two = row![
-        column![
-            text("Target (Exe, URL, or Command)")
-                .size(12)
-                .color(palette.text_muted),
-            text_input("wt.exe / https://... / command", &item.target)
-                .on_input(move |v| UiMessage::UpdateLauncherTarget(index, v))
-                .padding([8, 10])
-                .size(14)
-                .style(theme::text_input_style(palette)),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(3)),
-        column![
-            text("Arguments").size(12).color(palette.text_muted),
-            text_input("Optional", item.args.as_deref().unwrap_or(""))
-                .on_input(move |v| UiMessage::UpdateLauncherArgs(index, v))
-                .padding([8, 10])
-                .size(14)
-                .style(theme::text_input_style(palette)),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(2)),
-    ]
-    .spacing(10);
+    let disclosure = if expanded {
+        icons::chevron_down(16.0, palette.text_secondary)
+    } else {
+        icons::chevron_right(16.0, palette.text_secondary)
+    };
 
-    container(column![header, row_one, row_two].spacing(10))
-        .padding(16)
+    let header = header
+        .push(icon_button(
+            disclosure,
+            UiMessage::ToggleLauncherExpanded(index),
+            theme::icon_ghost_button_style(palette),
+        ))
+        .push(icon_button(
+            icons::trash(16.0, palette.accent_danger),
+            UiMessage::RemoveLauncher(index),
+            theme::danger_ghost_button_style(palette),
+        ))
+        .height(Length::Fixed(launcher_list::HEADER_HEIGHT));
+
+    let body = expanded.then(|| {
+        column![
+            row![
+                column![
+                    text("Label").size(12).color(palette.text_muted),
+                    text_input("Display label", &item.label)
+                        .on_input(move |v| UiMessage::UpdateLauncherLabel(index, v))
+                        .padding([8, 10])
+                        .size(14)
+                        .style(theme::text_input_style(palette)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+                column![
+                    text("Kind").size(12).color(palette.text_muted),
+                    pick_list(
+                        KIND_OPTIONS.as_slice(),
+                        Some(KindOption(item.kind)),
+                        move |opt| UiMessage::UpdateLauncherKind(index, opt.0),
+                    )
+                    .text_size(14)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(theme::device_pick_list_style(palette))
+                    .menu_style(theme::device_menu_style(palette)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+                column![
+                    text("Accent").size(12).color(palette.text_muted),
+                    text_input("#3B82F6", item.accent.as_deref().unwrap_or(""))
+                        .on_input(move |v| UiMessage::UpdateLauncherAccent(index, v))
+                        .padding([8, 10])
+                        .size(14)
+                        .style(theme::text_input_style(palette)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+            ]
+            .spacing(10),
+            row![
+                column![
+                    text("Target (Exe, URL, or Command)")
+                        .size(12)
+                        .color(palette.text_muted),
+                    text_input("wt.exe / https://... / command", &item.target)
+                        .on_input(move |v| UiMessage::UpdateLauncherTarget(index, v))
+                        .padding([8, 10])
+                        .size(14)
+                        .style(theme::text_input_style(palette)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+                column![
+                    text("Arguments").size(12).color(palette.text_muted),
+                    text_input("Optional", item.args.as_deref().unwrap_or(""))
+                        .on_input(move |v| UiMessage::UpdateLauncherArgs(index, v))
+                        .padding([8, 10])
+                        .size(14)
+                        .style(theme::text_input_style(palette)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+            ]
+            .spacing(10),
+        ]
+        .spacing(10)
+    });
+
+    let mut content = column![header].spacing(10);
+    if let Some(body) = body {
+        content = content.push(body);
+    }
+
+    let card: Element<'a, UiMessage> = container(content)
+        .padding(launcher_list::CARD_PADDING)
         .width(Length::Fill)
         .style(theme::elevated_card_style(palette))
-        .into()
+        .into();
+
+    card
 }
 
 fn view_general_tab<'a>(
@@ -537,19 +632,28 @@ fn view_layout_tab<'a>(
         .into()
 }
 
-fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<'a, UiMessage> {
+fn view_launchers_tab<'a>(
+    draft: &'a AppConfig,
+    expanded_launcher_ids: &HashSet<String>,
+    palette: AppPalette,
+) -> Element<'a, UiMessage> {
     let header = row![
         column![
             text("App Launcher")
                 .size(22)
                 .color(palette.text_primary)
                 .font(theme::font_weight(iced::font::Weight::Bold)),
-            text(format!("{} configured applications", draft.launchers.len()))
-                .size(13)
-                .color(palette.text_muted),
+            text(format!(
+                "{} configured applications. Drag the handle to reorder; click a card to expand or collapse it.",
+                draft.launchers.len()
+            ))
+            .size(13)
+            .color(palette.text_muted),
         ]
-        .spacing(4),
-        Space::with_width(Length::Fill),
+        .spacing(4)
+        // Take the leftover space so the button keeps its natural width.
+        .width(Length::Fill),
+        Space::with_width(Length::Fixed(16.0)),
         button(
             container(
                 text("+ Add Application")
@@ -577,19 +681,23 @@ fn view_launchers_tab<'a>(draft: &'a AppConfig, palette: AppPalette) -> Element<
         .align_x(Horizontal::Center)
         .into()
     } else {
-        let mut items_col = column![].spacing(12).width(Length::Fill);
+        let mut cards = Vec::with_capacity(draft.launchers.len());
+        let mut ids = Vec::with_capacity(draft.launchers.len());
         for (idx, item) in draft.launchers.iter().enumerate() {
-            items_col = items_col.push(launcher_editor_row(
-                idx,
-                draft.launchers.len(),
-                item,
-                palette,
-            ));
+            let expanded = expanded_launcher_ids.contains(&item.id);
+            cards.push(launcher_card(idx, item, expanded, palette));
+            ids.push(item.id.clone());
         }
-        scrollable(items_col)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        scrollable(launcher_list::LauncherList::new(
+            cards,
+            ids,
+            LAUNCHER_CARD_GAP,
+            palette,
+        ))
+        .id(launcher_list::scrollable_id())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     };
 
     column![header, Space::with_height(8), list]
@@ -605,6 +713,7 @@ pub fn view<'a>(
     edit_mode: bool,
     has_unsaved: bool,
     active_tab: SettingsTab,
+    expanded_launcher_ids: &HashSet<String>,
     interval_input: &'a str,
     config_path_str: &'a str,
     status_banner: Option<&'a str>,
@@ -675,7 +784,7 @@ pub fn view<'a>(
     let main_tab_content = match active_tab {
         SettingsTab::General => view_general_tab(draft, interval_input, config_path_str, palette),
         SettingsTab::Layout => view_layout_tab(draft, edit_mode, palette),
-        SettingsTab::AppLauncher => view_launchers_tab(draft, palette),
+        SettingsTab::AppLauncher => view_launchers_tab(draft, expanded_launcher_ids, palette),
     };
 
     let status_text = if let Some(banner) = status_banner {

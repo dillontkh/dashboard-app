@@ -58,8 +58,19 @@ struct VolumeSliderWidget {
 }
 
 impl VolumeSliderWidget {
+    /// Radius of the thumb knob.
+    fn thumb_r(&self) -> f32 {
+        (14.0 * self.scale).max(10.0)
+    }
+
+    /// Horizontal inset that keeps the thumb inside the widget at 0% and 100%.
     fn thumb_pad(&self) -> f32 {
-        (11.0 * self.scale).max(7.0)
+        self.thumb_r() + 2.0
+    }
+
+    /// Track thickness. Deliberately chunky so it reads well on the touchscreen.
+    fn track_h(&self) -> f32 {
+        (18.0 * self.scale).max(12.0)
     }
 
     fn value_from_pos(&self, bounds: Rectangle, pos: Point) -> f32 {
@@ -210,9 +221,9 @@ impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
         let h = bounds.height;
         let pad = self.thumb_pad();
         let usable_w = (w - pad * 2.0).max(1.0);
-        let track_h = (5.0 * self.scale).max(3.5);
+        let track_h = self.track_h();
         let track_y = bounds.y + (h - track_h) * 0.5;
-        let thumb_r = (9.5 * self.scale).max(6.5);
+        let thumb_r = self.thumb_r();
         let track_x = bounds.x + pad;
 
         renderer.fill_quad(
@@ -285,9 +296,9 @@ fn nav_chevron_button<'a>(
     scale: f32,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
-    let btn_w = (44.0 * scale).round().max(28.0);
-    let btn_h = (44.0 * scale).round().max(28.0);
-    let icon_sz = (22.0 * scale).round().max(15.0);
+    let btn_w = (52.0 * scale).round().max(34.0);
+    let btn_h = (52.0 * scale).round().max(34.0);
+    let icon_sz = (26.0 * scale).round().max(18.0);
 
     match target_id {
         Some(id) => {
@@ -313,26 +324,22 @@ fn nav_chevron_button<'a>(
     }
 }
 
-fn device_section<'a>(
-    section_title: &'a str,
-    is_input: bool,
+/// The output device picker: a chunky pill with prev/next chevrons and the device name,
+/// with its caption placed underneath.
+fn output_device_section<'a>(
     devices: &[AudioDevice],
     on_select: impl Fn(String) -> UiMessage + Copy,
     scale: f32,
-    show_labels: bool,
+    show_label: bool,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
     let (name, prev_id, next_id) = resolve_device_nav(devices);
     let label_size = (16.0 * scale).round().clamp(11.0, 20.0);
-    let name_size = (24.0 * scale).round().clamp(14.0, 32.0);
-    let icon_size = (23.0 * scale).round().clamp(15.0, 30.0);
-    let pill_h = (58.0 * scale).round().clamp(36.0, 74.0);
+    let name_size = (30.0 * scale).round().clamp(18.0, 38.0);
+    let icon_size = (28.0 * scale).round().clamp(18.0, 36.0);
+    let pill_h = (84.0 * scale).round().clamp(52.0, 104.0);
 
-    let dev_icon = if is_input {
-        icons::microphone(icon_size, palette.text_primary)
-    } else {
-        icons::headphones(icon_size, palette.text_primary)
-    };
+    let dev_icon = icons::headphones(icon_size, palette.text_primary);
 
     let center_label = container(
         row![
@@ -370,9 +377,9 @@ fn device_section<'a>(
     .height(Length::Fixed(pill_h))
     .style(theme::pill_container_style(palette));
 
-    if show_labels {
-        let header = container(
-            text(section_title)
+    if show_label {
+        let caption = container(
+            text("OUTPUT DEVICE")
                 .size(label_size)
                 .color(palette.text_muted)
                 .wrapping(text::Wrapping::None)
@@ -381,7 +388,7 @@ fn device_section<'a>(
         .width(Length::Fill)
         .align_x(Horizontal::Center);
 
-        column![header, pill]
+        column![pill, caption]
             .spacing((7.0 * scale).round())
             .width(Length::Fill)
             .into()
@@ -395,7 +402,9 @@ pub fn view<'a>(audio: &'a AudioState, palette: AppPalette) -> Element<'a, UiMes
         let w = size.width.max(200.0);
         let h = size.height.max(140.0);
         let scale = (w / 720.0).min(h / 360.0).clamp(0.55, 1.45);
-        let show_labels = h >= 245.0;
+        // Only the output picker lives below the volume pill now, so the caption fits
+        // even in fairly short widgets.
+        let show_labels = h >= 165.0;
 
         let vol_pct = (audio.master_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
         let pad = (18.0 * scale).round().max(10.0);
@@ -456,21 +465,9 @@ pub fn view<'a>(audio: &'a AudioState, palette: AppPalette) -> Element<'a, UiMes
         .height(Length::Fixed(pill_h))
         .style(theme::pill_container_style(palette));
 
-        let output_section = device_section(
-            "OUTPUT DEVICE",
-            false,
+        let output_section = output_device_section(
             &audio.playback_devices,
             UiMessage::SelectPlaybackDevice,
-            scale,
-            show_labels,
-            palette,
-        );
-
-        let input_section = device_section(
-            "INPUT DEVICE",
-            true,
-            &audio.recording_devices,
-            UiMessage::SelectRecordingDevice,
             scale,
             show_labels,
             palette,
@@ -481,7 +478,6 @@ pub fn view<'a>(audio: &'a AudioState, palette: AppPalette) -> Element<'a, UiMes
             Space::with_height(Length::Fill),
             output_section,
             Space::with_height(Length::Fill),
-            input_section,
         ]
         .spacing((6.0 * scale).round())
         .width(Length::Fill)

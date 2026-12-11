@@ -263,6 +263,26 @@ pub fn list_row_button_style(
     }
 }
 
+pub fn danger_ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match status {
+            button::Status::Hovered => with_alpha(p.accent_danger, 0.10),
+            button::Status::Pressed => with_alpha(p.accent_danger, 0.18),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.accent_danger,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(12.0),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
 pub fn primary_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let (bg, border_color) = match status {
@@ -295,35 +315,6 @@ pub fn ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> b
             button::Status::Active => (p.bg_elevated, p.border_subtle, p.text_primary),
             button::Status::Hovered => (p.bg_hover, p.border_strong, p.text_primary),
             button::Status::Pressed => (with_alpha(p.accent_blue, 0.14), p.accent_blue, p.text_primary),
-            button::Status::Disabled => (with_alpha(p.bg_elevated, 0.5), p.border_subtle, p.text_muted),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color,
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: Radius::from(12.0),
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-pub fn danger_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
-        let (bg, border_color, text_color) = match status {
-            button::Status::Active => (
-                with_alpha(p.accent_danger, 0.12),
-                with_alpha(p.accent_danger, 0.38),
-                p.accent_danger,
-            ),
-            button::Status::Hovered => (p.accent_danger, p.accent_danger, Color::WHITE),
-            button::Status::Pressed => (
-                Color::from_rgb(0.80, 0.18, 0.18),
-                p.accent_danger,
-                Color::WHITE,
-            ),
             button::Status::Disabled => (with_alpha(p.bg_elevated, 0.5), p.border_subtle, p.text_muted),
         };
         button::Style {

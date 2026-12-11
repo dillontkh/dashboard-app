@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,8 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
 
 use crate::config::{
-    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, MoveDirection,
-    load_config_from_path, save_config,
+    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, load_config_from_path,
+    save_config,
 };
 use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
@@ -33,6 +34,8 @@ pub enum Message {
     VisualizerSampled(VisualizerSnapshot),
     AudioUpdated(AudioState),
     FlushPlacementSave,
+    /// Frame tick while launcher cards are sliding in settings (see `subscription`).
+    LauncherDragTick,
     TrayPoll,
     WindowEvent(window::Id, window::Event),
     WindowOpened,
@@ -65,6 +68,14 @@ pub struct DashboardApp {
     display_mode: DisplayMode,
     edit_mode: bool,
     settings_tab: SettingsTab,
+    /// Launcher ids whose settings card is expanded. Cards start collapsed; this is
+    /// UI-only state and is not persisted.
+    expanded_launcher_ids: HashSet<String>,
+    /// True while a launcher card is being dragged in settings. The window only redraws
+    /// on events, so this keeps a frame tick running for the push/slide animation.
+    launcher_drag_active: bool,
+    /// Keeps the tick running briefly after a drop so the final glide can finish.
+    launcher_anim_until: Option<Instant>,
     interval_input: String,
     status_banner: Option<String>,
     now: DateTime<Local>,
@@ -167,6 +178,9 @@ impl DashboardApp {
             display_mode,
             edit_mode: false,
             settings_tab: SettingsTab::default(),
+            expanded_launcher_ids: HashSet::new(),
+            launcher_drag_active: false,
+            launcher_anim_until: None,
             interval_input,
             status_banner: tray_warning,
             now: Local::now(),
@@ -205,6 +219,7 @@ impl DashboardApp {
                 self.edit_mode,
                 self.has_unsaved_changes(),
                 self.settings_tab,
+                &self.expanded_launcher_ids,
                 &self.interval_input,
                 &self.config_path_str,
                 self.status_banner.as_deref(),
@@ -261,6 +276,14 @@ impl DashboardApp {
             );
         }
 
+        if self.launcher_drag_active || self.launcher_anim_until.is_some_and(|until| Instant::now() < until)
+        {
+            subs.push(
+                iced::time::every(Duration::from_millis(16))
+                    .map(|_| Message::LauncherDragTick),
+            );
+        }
+
         Subscription::batch(subs)
     }
 
@@ -295,6 +318,16 @@ impl DashboardApp {
                     }
                 }
                 self.audio = audio;
+                Task::none()
+            }
+
+            Message::LauncherDragTick => {
+                // Only purpose is a redraw; stop once the drop glide has had time to land.
+                if !self.launcher_drag_active
+                    && self.launcher_anim_until.is_some_and(|until| Instant::now() >= until)
+                {
+                    self.launcher_anim_until = None;
+                }
                 Task::none()
             }
 
@@ -380,7 +413,7 @@ impl DashboardApp {
                 Task::none()
             }
 
-            UiMessage::SelectPlaybackDevice(id) | UiMessage::SelectRecordingDevice(id) => {
+            UiMessage::SelectPlaybackDevice(id) => {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -517,6 +550,8 @@ impl DashboardApp {
 
             UiMessage::AddLauncher => {
                 let id = next_launcher_id(&self.draft_config.launchers);
+                // A brand-new card opens expanded so it can be edited right away.
+                self.expanded_launcher_ids.insert(id.clone());
                 self.draft_config.launchers.push(LauncherItem {
                     id,
                     label: String::from("New Action"),
@@ -532,30 +567,50 @@ impl DashboardApp {
 
             UiMessage::RemoveLauncher(idx) => {
                 if idx < self.draft_config.launchers.len() {
-                    self.draft_config.launchers.remove(idx);
+                    let removed = self.draft_config.launchers.remove(idx);
+                    self.expanded_launcher_ids.remove(&removed.id);
                 }
                 self.status_banner = None;
                 Task::none()
             }
 
-            UiMessage::MoveLauncher(idx, dir) => {
+            UiMessage::DropLauncher { from, to } => {
                 let len = self.draft_config.launchers.len();
-                let swap_with = match dir {
-                    MoveDirection::Up => idx.checked_sub(1),
-                    MoveDirection::Down => {
-                        if idx + 1 < len {
-                            Some(idx + 1)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(other) = swap_with {
-                    self.draft_config.launchers.swap(idx, other);
+                if from < len && to < len {
+                    let item = self.draft_config.launchers.remove(from);
+                    self.draft_config.launchers.insert(to, item);
                 }
                 self.status_banner = None;
                 Task::none()
+            }
+
+            UiMessage::ToggleLauncherExpanded(idx) => {
+                if let Some(item) = self.draft_config.launchers.get(idx) {
+                    let id = item.id.clone();
+                    if !self.expanded_launcher_ids.remove(&id) {
+                        self.expanded_launcher_ids.insert(id);
+                    }
+                }
+                Task::none()
+            }
+
+            UiMessage::LauncherDragActive(active) => {
+                self.launcher_drag_active = active;
+                if active {
+                    self.launcher_anim_until = None;
+                } else {
+                    self.launcher_anim_until =
+                        Some(Instant::now() + ui::launcher_list::SETTLE_TICK);
+                }
+                Task::none()
+            }
+
+            UiMessage::LauncherListScrollTo(offset) => {
+                iced::widget::scrollable::scroll_to::<Message>(
+                    ui::launcher_list::scrollable_id(),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
+                )
+                .map(|_| Message::LauncherDragTick)
             }
 
             UiMessage::UpdateLauncherLabel(idx, val) => {
@@ -627,6 +682,9 @@ impl DashboardApp {
                 }
                 window::Event::Closed => {
                     self.settings_id = None;
+                    // A drag can't outlive its window; make sure its tick stops too.
+                    self.launcher_drag_active = false;
+                    self.launcher_anim_until = None;
                     if self.pending_placement_save.take().is_some() {
                         self.save_window_placement_to_disk();
                     }
