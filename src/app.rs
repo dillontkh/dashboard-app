@@ -18,7 +18,7 @@ use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
 use crate::ui::{self, DashboardViewModel, SettingsTab, UiMessage};
 use crate::win;
-use crate::win::audio::AudioController;
+use crate::win::audio::{AudioController, AudioWatchEvent};
 use crate::win::telemetry::TelemetryCollector;
 use crate::win::tray::TrayManager;
 
@@ -1009,6 +1009,8 @@ fn telemetry_display_changed(prev: &TelemetrySnapshot, next: &TelemetrySnapshot)
             != next.gpu_percent.clamp(0.0, 100.0).round() as u32
 }
 
+// Kept for the unit test below; the live stream is now event-driven.
+#[allow(dead_code)]
 fn audio_state_changed(prev: &AudioState, next: &AudioState) -> bool {
     prev.is_muted != next.is_muted
         || (prev.master_volume - next.master_volume).abs() >= 0.005
@@ -1051,22 +1053,33 @@ fn tray_event_stream(notify: Arc<Notify>) -> impl iced::futures::Stream<Item = M
 }
 
 fn audio_watch_stream() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(4, |mut output| async move {
-        let mut last_sent: Option<AudioState> = None;
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+    iced::stream::channel(8, |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AudioWatchEvent>();
+        if std::thread::Builder::new()
+            .name("xeneon-audio-watch".to_string())
+            .spawn(move || win::audio::run_audio_watcher(tx))
+            .is_err()
+        {
+            return;
+        }
+
+        // Initial state so the widget has something to render right away.
+        if let Ok(next) = tokio::task::spawn_blocking(win::audio::get_audio_state).await {
+            let _ = output.send(Message::AudioUpdated(next)).await;
+        }
+
+        // Fully event-driven: Windows notifies the watcher thread via COM
+        // callbacks (volume/mute changes, default-device switches, device
+        // list changes). Refetch immediately, then drop any events that piled
+        // up while fetching so bursts collapse into one refresh with no
+        // added latency.
+        while rx.recv().await.is_some() {
+            while rx.try_recv().is_ok() {}
             let Ok(next) = tokio::task::spawn_blocking(win::audio::get_audio_state).await else {
                 continue;
             };
-            let changed = match &last_sent {
-                Some(prev) => audio_state_changed(prev, &next),
-                None => true,
-            };
-            if changed {
-                last_sent = Some(next.clone());
-                if output.send(Message::AudioUpdated(next)).await.is_err() {
-                    break;
-                }
+            if output.send(Message::AudioUpdated(next)).await.is_err() {
+                break;
             }
         }
     })

@@ -1,17 +1,20 @@
 use crate::types::{AudioDevice, AudioDeviceKind, AudioState};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows_core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, interface};
+use windows_core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, implement, interface};
 
 // Undocumented Windows Core Audio policy configuration COM interface used to switch default audio endpoints.
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -425,5 +428,188 @@ impl Drop for AudioController {
             guard.shutdown = true;
             self.shared.1.notify_one();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event-driven audio watcher
+//
+// Instead of polling Windows for the current audio state, we register two COM
+// notification objects and let the OS push changes to us:
+//
+//   * IAudioEndpointVolumeCallback  -> master volume / mute changes on the
+//     current default render endpoint (fires for changes made anywhere:
+//     keyboard keys, tray, other apps).
+//   * IMMNotificationClient         -> device add/remove/state changes and
+//     default-endpoint switches.
+// ---------------------------------------------------------------------------
+
+/// Reason the watcher woke up. The subscriber re-fetches full state for any of
+/// these, so the variants only exist for debugging/logging purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioWatchEvent {
+    VolumeChanged,
+    DefaultDeviceChanged,
+    DeviceListChanged,
+}
+
+struct WatcherInner {
+    enumerator: Option<IMMDeviceEnumerator>,
+    endpoint: Option<IAudioEndpointVolume>,
+    volume_cb: Option<IAudioEndpointVolumeCallback>,
+    device_client: Option<IMMNotificationClient>,
+}
+
+impl Default for WatcherInner {
+    fn default() -> Self {
+        Self {
+            enumerator: None,
+            endpoint: None,
+            volume_cb: None,
+            device_client: None,
+        }
+    }
+}
+
+struct AudioWatcherShared {
+    tx: tokio::sync::mpsc::UnboundedSender<AudioWatchEvent>,
+    inner: std::sync::Mutex<WatcherInner>,
+}
+
+/// (Re-)attaches the volume notification to the current default render endpoint.
+/// Unregisters any previous callback first so the stale endpoint stops firing.
+fn attach_default_volume_callback(shared: &std::sync::Arc<AudioWatcherShared>) {
+    let Ok(mut inner) = shared.inner.lock() else {
+        return;
+    };
+    let Some(enumerator) = &inner.enumerator else {
+        return;
+    };
+
+    let new_endpoint = default_endpoint_volume(enumerator).ok();
+
+    if let (Some(old_endpoint), Some(cb)) = (&inner.endpoint, &inner.volume_cb) {
+        unsafe {
+            old_endpoint.UnregisterControlChangeNotify(cb).ok();
+        }
+    }
+
+    if new_endpoint.is_some() {
+        if inner.volume_cb.is_none() {
+            inner.volume_cb = Some(
+                VolumeNotificationClient {
+                    shared: std::sync::Arc::clone(shared),
+                }
+                .into(),
+            );
+        }
+        if let (Some(endpoint), Some(cb)) = (&new_endpoint, &inner.volume_cb) {
+            unsafe {
+                endpoint.RegisterControlChangeNotify(cb).ok();
+            }
+        }
+    }
+
+    inner.endpoint = new_endpoint;
+}
+
+/// Watches the default render endpoint and pushes an event whenever anything
+/// relevant changes. Runs until the channel receiver is dropped.
+pub fn run_audio_watcher(tx: tokio::sync::mpsc::UnboundedSender<AudioWatchEvent>) {
+    let Ok(_com) = ComGuard::new() else {
+        return;
+    };
+
+    let shared = std::sync::Arc::new(AudioWatcherShared {
+        tx,
+        inner: std::sync::Mutex::new(WatcherInner::default()),
+    });
+
+    {
+        let Ok(mut inner) = shared.inner.lock() else {
+            return;
+        };
+        match create_enumerator() {
+            Ok(enumerator) => {
+                let client: IMMNotificationClient = DeviceNotificationClient {
+                    shared: std::sync::Arc::clone(&shared),
+                }
+                .into();
+                unsafe {
+                    enumerator.RegisterEndpointNotificationCallback(&client).ok();
+                }
+                inner.device_client = Some(client);
+                inner.enumerator = Some(enumerator);
+            }
+            Err(_) => return,
+        }
+    }
+    attach_default_volume_callback(&shared);
+
+    // Park until the subscriber goes away. Callbacks keep firing on their own
+    // COM threads while we hold the COM references alive.
+    while !shared.tx.is_closed() {
+        std::thread::park_timeout(std::time::Duration::from_secs(30));
+    }
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeNotificationClient {
+    shared: std::sync::Arc<AudioWatcherShared>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationClient_Impl {
+    fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
+        // Notifications arrive on audio threads; just signal, no COM work here.
+        let _ = self.shared.tx.send(AudioWatchEvent::VolumeChanged);
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceNotificationClient {
+    shared: std::sync::Arc<AudioWatcherShared>,
+}
+
+impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &windows_core::PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        let _ = self.shared.tx.send(AudioWatchEvent::DeviceListChanged);
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        let _ = self.shared.tx.send(AudioWatchEvent::DeviceListChanged);
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        let _ = self.shared.tx.send(AudioWatchEvent::DeviceListChanged);
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &windows_core::PCWSTR,
+    ) -> windows_core::Result<()> {
+        if flow == eRender && role == eConsole {
+            // Move the volume callback over to the new default endpoint.
+            attach_default_volume_callback(&self.shared);
+            let _ = self.shared.tx.send(AudioWatchEvent::DefaultDeviceChanged);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &windows_core::PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
     }
 }
