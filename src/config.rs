@@ -555,12 +555,26 @@ pub struct AppConfig {
     pub config_version: u32,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Optional per-mode color overrides for the accent/background palette.
+    /// Hand-edited in config.toml; absent or invalid colors fall back to the
+    /// built-in palette. See `theme::resolve`.
+    #[serde(default, skip_serializing_if = "ThemeCustomization::is_empty")]
+    pub theme: ThemeCustomization,
     #[serde(default)]
     pub clock_format: ClockFormat,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default = "default_frosted_glass")]
     pub frosted_glass: bool,
+    /// How much the desktop shows through the dashboard canvas when
+    /// Transparency Mode is on: 0 = opaque, 1 = fully see-through. The tint
+    /// color is the resolved palette's Background color.
+    #[serde(default = "default_background_transparency")]
+    pub background_transparency: f32,
+    /// Same, for widget cards, elevated surfaces and hover washes (tint =
+    /// Card color).
+    #[serde(default = "default_card_transparency")]
+    pub card_transparency: f32,
     #[serde(default = "default_interval_ms")]
     pub telemetry_interval_ms: u64,
     #[serde(default)]
@@ -573,12 +587,94 @@ pub struct AppConfig {
     pub launchers: Vec<LauncherItem>,
 }
 
+/// Per-mode color overrides, expressed as `#RRGGBB` hex strings so the config
+/// file stays hand-editable. `None` means "use the built-in palette color";
+/// unparsable hex is also treated as unset by `theme::resolve`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ThemeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    /// Unset when `accent` is set: hover/pressed are derived from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_pressed: Option<String>,
+    /// Secondary (indigo) accent used by badges and decorative fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_secondary: Option<String>,
+    /// Dashboard canvas behind all widgets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// Widget card surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    /// Raised surfaces: menus, popups, edit-overlay bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<String>,
+    /// Hover wash behind rows and ghost buttons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover: Option<String>,
+    /// Hairlines, card outlines, input borders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_subtle: Option<String>,
+    /// Emphasized borders and dividers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_strong: Option<String>,
+    /// Primary text and headings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Labels and captions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_secondary: Option<String>,
+    /// Hints, timestamps, footnotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_muted: Option<String>,
+    /// Positive states and OK indicators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<String>,
+    /// Delete/remove buttons and error text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger: Option<String>,
+}
+
+/// The `[theme]` config section: optional overrides per theme mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ThemeCustomization {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<ThemeOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<ThemeOverrides>,
+}
+
+impl ThemeCustomization {
+    pub fn overrides_for(&self, mode: ThemeMode) -> Option<&ThemeOverrides> {
+        match mode {
+            ThemeMode::Dark => self.dark.as_ref(),
+            ThemeMode::Light => self.light.as_ref(),
+        }
+    }
+
+    /// True when no overrides exist for either mode; used with
+    /// `skip_serializing_if` so default configs stay free of a `[theme]` table.
+    pub fn is_empty(&self) -> bool {
+        self.dark.is_none() && self.light.is_none()
+    }
+}
+
 fn default_interval_ms() -> u64 {
     5000
 }
 
 fn default_frosted_glass() -> bool {
     true
+}
+
+fn default_background_transparency() -> f32 {
+    0.65
+}
+
+fn default_card_transparency() -> f32 {
+    0.2
 }
 
 fn default_launchers() -> Vec<LauncherItem> {
@@ -627,9 +723,12 @@ impl Default for AppConfig {
         Self {
             config_version: CURRENT_CONFIG_VERSION,
             theme_mode: ThemeMode::Dark,
+            theme: ThemeCustomization::default(),
             clock_format: ClockFormat::H24,
             launch_at_startup: false,
             frosted_glass: default_frosted_glass(),
+            background_transparency: default_background_transparency(),
+            card_transparency: default_card_transparency(),
             telemetry_interval_ms: default_interval_ms(),
             window: WindowPlacement::default(),
             settings_window: SettingsWindowPlacement::default(),
@@ -689,6 +788,18 @@ impl AppConfig {
                 }
             }
             self.config_version = CURRENT_CONFIG_VERSION;
+            changed = true;
+        }
+        // Clamp hand-edited transparency values into range; report the change
+        // so the normalized values are persisted.
+        let bg = self.background_transparency.clamp(0.0, 1.0);
+        if (bg - self.background_transparency).abs() > f32::EPSILON {
+            self.background_transparency = bg;
+            changed = true;
+        }
+        let card = self.card_transparency.clamp(0.0, 1.0);
+        if (card - self.card_transparency).abs() > f32::EPSILON {
+            self.card_transparency = card;
             changed = true;
         }
         self.layout.normalize();
@@ -894,5 +1005,70 @@ height_weight = 100.0
         assert_eq!(cols[1].2.len(), 2);
         assert_eq!(cols[1].2[0].kind, WidgetKind::Telemetry);
         assert_eq!(cols[1].2[1].kind, WidgetKind::Visualizer);
+    }
+
+    #[test]
+    fn transparency_values_round_trip_and_clamp() {
+        let cfg: AppConfig =
+            toml::from_str("background_transparency = 0.4\ncard_transparency = 0.7\n")
+                .expect("parse transparency config");
+        assert!((cfg.background_transparency - 0.4).abs() < 1e-6);
+        assert!((cfg.card_transparency - 0.7).abs() < 1e-6);
+
+        let defaults = AppConfig::default();
+        assert!((defaults.background_transparency - 0.65).abs() < 1e-6);
+        assert!((defaults.card_transparency - 0.2).abs() < 1e-6);
+
+        // Out-of-range hand edits are clamped and reported as changed so the
+        // normalized values get persisted.
+        let mut bad: AppConfig =
+            toml::from_str("background_transparency = 5.0\ncard_transparency = -1.0\n")
+                .expect("parse out-of-range config");
+        assert!(bad.migrate_and_normalize());
+        assert!((bad.background_transparency - 1.0).abs() < 1e-6);
+        assert!((bad.card_transparency - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn theme_section_round_trips_and_defaults_omitted() {
+        // A config with [theme] overrides parses and serializes losslessly.
+        let with_theme = r##"
+[theme.dark]
+accent = "#A855F7"
+background = "#12081F"
+
+[theme.light]
+accent_secondary = "#7C3AED"
+card = "#FFFFFF"
+"##;
+        let cfg: AppConfig = toml::from_str(with_theme).expect("parse themed config");
+        let dark = cfg
+            .theme
+            .overrides_for(ThemeMode::Dark)
+            .expect("dark overrides");
+        assert_eq!(dark.accent.as_deref(), Some("#A855F7"));
+        assert_eq!(dark.background.as_deref(), Some("#12081F"));
+        assert!(dark.accent_hover.is_none());
+        let light = cfg
+            .theme
+            .overrides_for(ThemeMode::Light)
+            .expect("light overrides");
+        assert_eq!(light.accent_secondary.as_deref(), Some("#7C3AED"));
+        assert_eq!(light.card.as_deref(), Some("#FFFFFF"));
+
+        let text = toml::to_string(&cfg).expect("serialize");
+        assert!(text.contains("[theme.dark]"));
+        assert!(text.contains("[theme.light]"));
+
+        // The default config has no [theme] table at all.
+        let plain = toml::to_string(&AppConfig::default()).expect("serialize default");
+        assert!(
+            !plain.contains("[theme"),
+            "default config must omit [theme]"
+        );
+
+        // Round-trip preserves the overrides.
+        let reparsed: AppConfig = toml::from_str(&text).expect("reparse");
+        assert_eq!(reparsed.theme, cfg.theme);
     }
 }

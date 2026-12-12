@@ -12,12 +12,15 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
 
 use crate::config::{
-    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, load_config_from_path,
-    save_config,
+    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, ThemeMode,
+    load_config_from_path, save_config,
 };
 use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
-use crate::ui::{self, DashboardViewModel, SettingsTab, UiMessage};
+use crate::ui::{
+    self, ColorField, ColorPickerState, DashboardViewModel, SettingsTab, SettingsViewCtx,
+    UiMessage, color_picker,
+};
 use crate::win;
 use crate::win::audio::{AudioController, AudioWatchEvent};
 use crate::win::telemetry::TelemetryCollector;
@@ -78,6 +81,13 @@ pub struct DashboardApp {
     /// Keeps the tick running briefly after a drop so the final glide can finish.
     launcher_anim_until: Option<Instant>,
     interval_input: String,
+    /// Appearance-tab picker state (which mode/field + current HSV). UI-only.
+    color_picker: ColorPickerState,
+    /// Measured (top, bottom) window-space bounds of the color section, probed
+    /// from the layout each frame; shared with the probe canvas.
+    color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
+    /// Latest Appearance-tab scroll info: (scroll offset, viewport top).
+    color_scroll: Option<(f32, f32)>,
     status_banner: Option<String>,
     now: DateTime<Local>,
 }
@@ -105,7 +115,7 @@ fn dashboard_window_settings(cfg: &AppConfig) -> window::Settings {
 }
 
 fn settings_window_settings(cfg: &AppConfig) -> window::Settings {
-    let w = cfg.settings_window.width.max(680.0);
+    let w = cfg.settings_window.width.max(940.0);
     let h = cfg.settings_window.height.max(500.0);
 
     let position = match (cfg.settings_window.x, cfg.settings_window.y) {
@@ -140,6 +150,14 @@ impl DashboardApp {
         let draft_config = config.clone();
         let interval_input = config.telemetry_interval_ms.to_string();
         let display_mode = config.window.display_mode;
+        let color_picker = ColorPickerState {
+            mode: config.theme_mode,
+            field: ColorField::Accent,
+            hue: 0.0,
+            sat: 0.0,
+            val: 0.0,
+            sticky_offset: 0.0,
+        };
         let initial_size = Size::new(
             config.window.width.max(720.0),
             config.window.height.max(280.0),
@@ -185,6 +203,9 @@ impl DashboardApp {
             launcher_drag_active: false,
             launcher_anim_until: None,
             interval_input,
+            color_picker,
+            color_section_bounds: Arc::new(Mutex::new(None)),
+            color_scroll: None,
             status_banner: tray_warning,
             now: Local::now(),
         };
@@ -194,6 +215,11 @@ impl DashboardApp {
             app.spawn_initial_telemetry(),
             app.spawn_initial_audio(),
         ]);
+
+        // Sync the picker to the effective accent color (needs draft_config,
+        // hence after the struct is built).
+        let mut app = app;
+        app.sync_color_picker();
 
         (app, initial_tasks)
     }
@@ -211,14 +237,14 @@ impl DashboardApp {
     }
 
     pub fn theme(&self, _id: window::Id) -> Theme {
-        theme::app_theme(self.draft_config.theme_mode)
+        theme::app_theme(self.draft_config.theme_mode, &self.draft_config.theme)
     }
 
     /// Program-wide renderer style. With frosted glass enabled the window background is
     /// cleared to transparent so the desktop (wallpaper) shows through the gaps;
     /// otherwise it paints an opaque background.
     pub fn program_appearance(&self, _theme: &Theme) -> Appearance {
-        let p = theme::palette(self.draft_config.theme_mode);
+        let p = theme::resolve(self.draft_config.theme_mode, &self.draft_config.theme);
         let transparent = self.draft_config.frosted_glass;
         Appearance {
             background_color: if transparent {
@@ -232,17 +258,19 @@ impl DashboardApp {
 
     pub fn view(&self, id: window::Id) -> iced::Element<'_, Message> {
         if Some(id) == self.settings_id {
-            return ui::view_settings(
-                &self.draft_config,
-                &self.window_status,
-                self.edit_mode,
-                self.has_unsaved_changes(),
-                self.settings_tab,
-                &self.expanded_launcher_ids,
-                &self.interval_input,
-                &self.config_path_str,
-                self.status_banner.as_deref(),
-            )
+            return ui::view_settings(SettingsViewCtx {
+                draft: &self.draft_config,
+                window_status: &self.window_status,
+                edit_mode: self.edit_mode,
+                has_unsaved: self.has_unsaved_changes(),
+                active_tab: self.settings_tab,
+                expanded_launcher_ids: &self.expanded_launcher_ids,
+                interval_input: &self.interval_input,
+                color_picker: &self.color_picker,
+                color_section_bounds: Arc::clone(&self.color_section_bounds),
+                config_path_str: &self.config_path_str,
+                status_banner: self.status_banner.as_deref(),
+            })
             .map(Message::Ui);
         }
 
@@ -538,6 +566,61 @@ impl DashboardApp {
                 Task::none()
             }
 
+            UiMessage::SelectAppearanceMode(mode) => {
+                self.color_picker.mode = mode;
+                self.sync_color_picker();
+                Task::none()
+            }
+
+            UiMessage::SelectAppearanceField(field) => {
+                self.color_picker.field = field;
+                self.sync_color_picker();
+                Task::none()
+            }
+
+            UiMessage::ColorPickedHue(h) => {
+                self.color_picker.hue = h;
+                // A hue drag on a gray/black color is invisible; jump to a
+                // fully-saturated version so the ring always does something.
+                if self.color_picker.sat < 0.02 {
+                    self.color_picker.sat = 1.0;
+                    self.color_picker.val = 1.0;
+                }
+                self.apply_color_picker();
+                Task::none()
+            }
+
+            UiMessage::ColorPickedSv { s, v } => {
+                self.color_picker.sat = s;
+                self.color_picker.val = v;
+                self.apply_color_picker();
+                Task::none()
+            }
+
+            UiMessage::ClearAppearanceField => {
+                self.clear_color_field();
+                Task::none()
+            }
+
+            UiMessage::ResetAppearanceMode => {
+                let mode = self.color_picker.mode;
+                match mode {
+                    ThemeMode::Dark => self.draft_config.theme.dark = None,
+                    ThemeMode::Light => self.draft_config.theme.light = None,
+                }
+                self.sync_color_picker();
+                Task::none()
+            }
+
+            UiMessage::ColorAreaScrolled {
+                scroll_y,
+                viewport_top,
+            } => {
+                self.color_scroll = Some((scroll_y, viewport_top));
+                self.update_color_picker_offset();
+                Task::none()
+            }
+
             UiMessage::SetThemeMode(mode) => {
                 self.draft_config.theme_mode = mode;
                 self.telemetry_caches.clear();
@@ -550,6 +633,16 @@ impl DashboardApp {
                 self.draft_config.frosted_glass = enabled;
                 self.status_banner = None;
                 frosted_glass_task(self.dashboard_id, &self.draft_config)
+            }
+
+            UiMessage::SetBackgroundTransparency(t) => {
+                self.draft_config.background_transparency = t.clamp(0.0, 1.0);
+                Task::none()
+            }
+
+            UiMessage::SetCardTransparency(t) => {
+                self.draft_config.card_transparency = t.clamp(0.0, 1.0);
+                Task::none()
             }
 
             UiMessage::SetClockFormat(fmt) => {
@@ -814,6 +907,72 @@ impl DashboardApp {
         Task::batch(tasks)
     }
 
+    /// Re-reads the picker's HSV from the effective color of the selected
+    /// mode/field. Hue is preserved when the color carries none (gray/black).
+    fn sync_color_picker(&mut self) {
+        let cp = self.color_picker;
+        let p = theme::resolve(cp.mode, &self.draft_config.theme);
+        let color = cp.field.read_effective(&p);
+        let (h, s, v) = theme::rgb_to_hsv(color);
+        self.color_picker.sat = s;
+        self.color_picker.val = v;
+        if s > 0.02 && v > 0.02 {
+            self.color_picker.hue = h;
+        }
+    }
+
+    /// Writes the picker's current HSV back into the draft config override for
+    /// the selected mode/field, as a `#RRGGBB` string.
+    fn apply_color_picker(&mut self) {
+        let cp = self.color_picker;
+        let color = theme::hsv_to_rgb(cp.hue, cp.sat, cp.val);
+        let hex = theme::color_to_hex(color);
+        let overrides = match cp.mode {
+            ThemeMode::Dark => self
+                .draft_config
+                .theme
+                .dark
+                .get_or_insert_with(Default::default),
+            ThemeMode::Light => self
+                .draft_config
+                .theme
+                .light
+                .get_or_insert_with(Default::default),
+        };
+        cp.field.set_on(overrides, Some(hex));
+    }
+
+    /// Recomputes the sticky offset that pins the picker pane near the top of
+    /// the viewport while the color section scrolls, capped so the pane stops
+    /// at the section's bottom edge and never overlaps later content.
+    fn update_color_picker_offset(&mut self) {
+        let Some((scroll_y, viewport_top)) = self.color_scroll else {
+            return;
+        };
+        let bounds = self
+            .color_section_bounds
+            .lock()
+            .ok()
+            .and_then(|guard| *guard);
+        if let Some((pane_top, pane_bottom)) = bounds {
+            self.color_picker.sticky_offset =
+                color_picker::sticky_offset(scroll_y, viewport_top, pane_top, pane_bottom);
+        }
+    }
+
+    /// Removes the override on the selected field and re-syncs the picker.
+    fn clear_color_field(&mut self) {
+        let cp = self.color_picker;
+        let overrides = match cp.mode {
+            ThemeMode::Dark => self.draft_config.theme.dark.as_mut(),
+            ThemeMode::Light => self.draft_config.theme.light.as_mut(),
+        };
+        if let Some(overrides) = overrides {
+            cp.field.set_on(overrides, None);
+        }
+        self.sync_color_picker();
+    }
+
     fn open_or_focus_settings(&mut self) -> Task<Message> {
         if let Some(settings_id) = self.settings_id {
             return window::gain_focus(settings_id);
@@ -911,6 +1070,7 @@ impl DashboardApp {
         self.draft_config = self.config.clone();
         self.interval_input = self.config.telemetry_interval_ms.to_string();
         self.telemetry_caches.clear();
+        self.sync_color_picker();
         self.status_banner = Some("Reverted unsaved changes".to_string());
     }
 

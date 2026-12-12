@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -9,8 +10,10 @@ use iced::{Background, Color, Element, Length, Theme};
 
 use crate::config::{AppConfig, ClockFormat, DisplayMode, LauncherItem, LauncherKind, ThemeMode};
 use crate::theme::{self, AppPalette};
-use crate::types::WindowStatus;
-use crate::ui::{SettingsTab, UiMessage, icons, launcher_list, layout_editor};
+use crate::ui::{
+    ColorField, ColorPickerState, SettingsTab, SettingsViewCtx, UiMessage, color_picker, icons,
+    launcher_list, layout_editor, transparency_slider,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KindOption(LauncherKind);
@@ -111,6 +114,35 @@ fn mode_button<'a>(
     } else {
         btn.style(theme::ghost_button_style(palette)).into()
     }
+}
+
+/// One transparency slider row: label, palette-styled rail, live % readout.
+fn transparency_slider<'a>(
+    label: &'a str,
+    hint: &'a str,
+    value: f32,
+    on_change: fn(f32) -> UiMessage,
+    palette: AppPalette,
+) -> Element<'a, UiMessage> {
+    row![
+        column![
+            text(label)
+                .size(12)
+                .color(palette.text_secondary)
+                .font(theme::font_weight(iced::font::Weight::Semibold)),
+            text(hint).size(10).color(palette.text_muted),
+        ]
+        .spacing(1)
+        .width(Length::Fixed(120.0)),
+        transparency_slider::TransparencySliderWidget::new(value, palette, on_change),
+        text(format!("{}%", (value * 100.0).round() as i32))
+            .size(12)
+            .color(palette.text_muted)
+            .width(Length::Fixed(40.0)),
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center)
+    .into()
 }
 
 fn segment_button<'a>(
@@ -424,25 +456,29 @@ fn launcher_card<'a>(
     card
 }
 
-fn view_general_tab<'a>(
+/// Theme tab: theme mode, transparency mode, and per-mode palette overrides
+/// edited with a circular HSV picker. The settings palette itself is resolved
+/// from the draft, so every change previews live across the whole settings
+/// window.
+fn view_theme_tab<'a>(
     draft: &'a AppConfig,
-    interval_input: &'a str,
-    config_path_str: &'a str,
+    picker: &ColorPickerState,
+    color_section_bounds: &Arc<Mutex<Option<(f32, f32)>>>,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
     let header = column![
-        text("General")
+        text("Theme")
             .size(22)
             .color(palette.text_primary)
             .font(theme::font_weight(iced::font::Weight::Bold)),
-        text("Appearance, clock, polling interval, and startup behavior.")
+        text("Mode, transparency, and custom accent colors.")
             .size(13)
             .color(palette.text_muted),
     ]
     .spacing(4);
 
-    let theme_row = setting_row(
-        "Appearance",
+    let theme_mode_row = setting_row(
+        "Theme",
         "Dark mode is default; switch anytime",
         row![
             segment_button(
@@ -463,27 +499,337 @@ fn view_general_tab<'a>(
         palette,
     );
 
-    let frosted_row = setting_row(
-        "Frosted Glass",
-        "Blur the desktop wallpaper behind the dashboard (acrylic)",
-        row![
-            segment_button(
-                "On",
-                draft.frosted_glass,
-                UiMessage::SetFrostedGlass(true),
+    let transparency_row = setting_row(
+        "Transparency Mode",
+        "Acrylic backdrop; the tint comes from your Background & Card colors",
+        column![
+            row![
+                segment_button(
+                    "On",
+                    draft.frosted_glass,
+                    UiMessage::SetFrostedGlass(true),
+                    palette,
+                ),
+                segment_button(
+                    "Off",
+                    !draft.frosted_glass,
+                    UiMessage::SetFrostedGlass(false),
+                    palette,
+                ),
+            ]
+            .spacing(8),
+            transparency_slider(
+                "Background",
+                "Desktop shows through the canvas",
+                draft.background_transparency,
+                UiMessage::SetBackgroundTransparency,
                 palette,
             ),
-            segment_button(
-                "Off",
-                !draft.frosted_glass,
-                UiMessage::SetFrostedGlass(false),
+            transparency_slider(
+                "Cards & Menus",
+                "Widget cards, popups, hover wash",
+                draft.card_transparency,
+                UiMessage::SetCardTransparency,
                 palette,
             ),
         ]
-        .spacing(8)
+        .spacing(10)
+        .width(Length::Fixed(360.0))
         .into(),
         palette,
     );
+
+    let mode_overrides = draft.theme.overrides_for(picker.mode);
+    let picker_resolved = theme::resolve(picker.mode, &draft.theme);
+    let effective_hex = theme::color_to_hex(picker.field.read_effective(&picker_resolved));
+    let has_override = mode_overrides
+        .and_then(|o| picker.field.get_from(o))
+        .is_some();
+    let any_override = mode_overrides.is_some();
+    let mode_label = match picker.mode {
+        ThemeMode::Dark => "Dark",
+        ThemeMode::Light => "Light",
+    };
+
+    let mode_row = row![
+        text("STYLING")
+            .size(11)
+            .color(palette.text_muted)
+            .font(theme::font_weight(iced::font::Weight::Semibold)),
+        segment_button(
+            "Dark",
+            picker.mode == ThemeMode::Dark,
+            UiMessage::SelectAppearanceMode(ThemeMode::Dark),
+            palette,
+        ),
+        segment_button(
+            "Light",
+            picker.mode == ThemeMode::Light,
+            UiMessage::SelectAppearanceMode(ThemeMode::Light),
+            palette,
+        ),
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center);
+
+    // Grouped color cards (left column of the sticky-pair row).
+    let mut groups_col = column![].spacing(10).width(Length::Fill);
+    for group in COLOR_GROUPS {
+        groups_col = groups_col.push(
+            text(group.title)
+                .size(11)
+                .color(palette.text_muted)
+                .font(theme::font_weight(iced::font::Weight::Semibold)),
+        );
+        let mut grid = column![].spacing(8);
+        for chunk in group.fields.chunks(2) {
+            let mut grid_row = row![].spacing(8);
+            for field in chunk {
+                grid_row = grid_row.push(color_card_button(
+                    *field,
+                    *field == picker.field,
+                    mode_overrides.and_then(|o| field.get_from(o)).is_some(),
+                    field.read_effective(&picker_resolved),
+                    palette,
+                ));
+            }
+            grid = grid.push(grid_row.width(Length::Fill));
+        }
+        groups_col = groups_col.push(grid);
+    }
+
+    // Sticky picker pane (right column): pinned near the viewport top while
+    // the color section scrolls, capped at the section's bottom edge. The
+    // probe measures the pane's laid-out bounds for that computation.
+    let probe = color_picker::BoundsProbe {
+        cell: Arc::clone(color_section_bounds),
+    };
+    let probe_element: Element<UiMessage> = probe.into();
+    // The probe is layered under the pane content (Stack) so it measures the
+    // full pane height even while the sticky offset pushes the card down.
+    let pane_content: Element<UiMessage> = column![
+            Space::with_height(Length::Fixed(picker.sticky_offset)),
+            container(
+                column![
+                    color_picker::ColorPickerWidget::new(
+                        (picker.hue, picker.sat, picker.val),
+                        palette,
+                    ),
+                    text(effective_hex).size(12).color(palette.text_secondary),
+                    row![
+                        button(
+                            text("Clear Override")
+                                .size(12)
+                                .color(palette.accent_danger)
+                                .font(theme::font_weight(iced::font::Weight::Medium))
+                        )
+                        .padding([5, 10])
+                        .style(theme::danger_ghost_button_style(palette))
+                        .on_press_maybe(has_override.then_some(UiMessage::ClearAppearanceField)),
+                        button(
+                            text(format!("Reset {}", mode_label))
+                                .size(12)
+                                .color(palette.text_secondary)
+                                .font(theme::font_weight(iced::font::Weight::Medium))
+                        )
+                        .padding([5, 10])
+                        .style(theme::ghost_button_style(palette))
+                        .on_press_maybe(any_override.then_some(UiMessage::ResetAppearanceMode)),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(8)
+                .align_x(Horizontal::Center)
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fixed(color_picker::PICKER_CARD_HEIGHT))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.bg_elevated)),
+                border: iced::Border {
+                    color: palette.border_subtle,
+                    width: 1.0,
+                    radius: iced::border::Radius::from(12.0),
+                },
+                ..Default::default()
+            })
+        ]
+    .width(Length::Fill)
+    .into();
+    let picker_pane = iced::widget::Stack::with_children(vec![probe_element, pane_content])
+        .width(Length::Fixed(color_picker::SIZE + 20.0));
+
+    scrollable(
+        column![
+            header,
+            Space::with_height(12),
+            theme_mode_row,
+            hairline(palette),
+            transparency_row,
+            hairline(palette),
+            text("ACCENT & SURFACE OVERRIDES")
+                .size(11)
+                .color(palette.text_muted)
+                .font(theme::font_weight(iced::font::Weight::Semibold)),
+            mode_row,
+            hairline(palette),
+            row![groups_col, picker_pane]
+                .spacing(16)
+                .width(Length::Fill),
+        ]
+        .spacing(14)
+        .width(Length::Fill),
+    )
+    .on_scroll(|viewport| UiMessage::ColorAreaScrolled {
+        scroll_y: viewport.absolute_offset().y,
+        viewport_top: viewport.bounds().y,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+/// Visual grouping of the overridable palette colors in the Appearance tab.
+struct ColorGroup {
+    title: &'static str,
+    fields: &'static [ColorField],
+}
+
+const COLOR_GROUPS: &[ColorGroup] = &[
+    ColorGroup {
+        title: "BRAND & ACCENT",
+        fields: &[
+            ColorField::Accent,
+            ColorField::AccentHover,
+            ColorField::AccentPressed,
+            ColorField::AccentSecondary,
+        ],
+    },
+    ColorGroup {
+        title: "SURFACES",
+        fields: &[
+            ColorField::Background,
+            ColorField::Card,
+            ColorField::Elevated,
+            ColorField::Hover,
+        ],
+    },
+    ColorGroup {
+        title: "BORDERS",
+        fields: &[ColorField::BorderSubtle, ColorField::BorderStrong],
+    },
+    ColorGroup {
+        title: "TEXT",
+        fields: &[
+            ColorField::Text,
+            ColorField::TextSecondary,
+            ColorField::TextMuted,
+        ],
+    },
+    ColorGroup {
+        title: "STATUS",
+        fields: &[ColorField::Success, ColorField::Danger],
+    },
+];
+
+/// One color card in the grouped grid: color dot, name, what it affects, and
+/// the currently effective hex. Selected card gets an accent border and wash;
+/// overridden cards show their hex in the accent color.
+fn color_card_button<'a>(
+    field: ColorField,
+    selected: bool,
+    overridden: bool,
+    color: iced::Color,
+    palette: AppPalette,
+) -> Element<'a, UiMessage> {
+    let dot = container(Space::new(Length::Fixed(14.0), Length::Fixed(14.0))).style(move |_| {
+        container::Style {
+            background: Some(Background::Color(color)),
+            border: iced::Border {
+                color: if selected {
+                    palette.accent_blue
+                } else {
+                    palette.border_strong
+                },
+                width: if selected { 2.0 } else { 1.0 },
+                radius: iced::border::Radius::from(7.0),
+            },
+            ..Default::default()
+        }
+    });
+
+    let content = column![
+        row![
+            dot,
+            text(field.label())
+                .size(13)
+                .color(if selected {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                })
+                .font(theme::font_weight(if selected {
+                    iced::font::Weight::Bold
+                } else {
+                    iced::font::Weight::Semibold
+                })),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+        text(field.description()).size(10).color(palette.text_muted),
+        text(theme::color_to_hex(color))
+            .size(11)
+            .color(if overridden {
+                palette.accent_blue
+            } else {
+                palette.text_secondary
+            }),
+    ]
+    .spacing(4);
+
+    button(content)
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |_theme, status| iced::widget::button::Style {
+            background: Some(Background::Color(if selected {
+                theme::with_alpha(palette.accent_blue, 0.10)
+            } else if status == iced::widget::button::Status::Hovered {
+                theme::with_alpha(palette.bg_hover, 0.6)
+            } else {
+                palette.bg_elevated
+            })),
+            text_color: palette.text_primary,
+            border: iced::Border {
+                color: if selected {
+                    palette.accent_blue
+                } else {
+                    palette.border_subtle
+                },
+                width: if selected { 1.5 } else { 1.0 },
+                radius: iced::border::Radius::from(10.0),
+            },
+            shadow: iced::Shadow::default(),
+        })
+        .on_press(UiMessage::SelectAppearanceField(field))
+        .into()
+}
+
+fn view_general_tab<'a>(
+    draft: &'a AppConfig,
+    interval_input: &'a str,
+    config_path_str: &'a str,
+    palette: AppPalette,
+) -> Element<'a, UiMessage> {
+    let header = column![
+        text("General")
+            .size(22)
+            .color(palette.text_primary)
+            .font(theme::font_weight(iced::font::Weight::Bold)),
+        text("Clock format, polling interval, and startup behavior.")
+            .size(13)
+            .color(palette.text_muted),
+    ]
+    .spacing(4);
 
     let clock_row = setting_row(
         "Clock Format",
@@ -563,10 +909,6 @@ fn view_general_tab<'a>(
         column![
             header,
             Space::with_height(12),
-            theme_row,
-            hairline(palette),
-            frosted_row,
-            hairline(palette),
             clock_row,
             hairline(palette),
             interval_row,
@@ -725,18 +1067,21 @@ fn view_launchers_tab<'a>(
         .into()
 }
 
-pub fn view<'a>(
-    draft: &'a AppConfig,
-    window_status: &'a WindowStatus,
-    edit_mode: bool,
-    has_unsaved: bool,
-    active_tab: SettingsTab,
-    expanded_launcher_ids: &HashSet<String>,
-    interval_input: &'a str,
-    config_path_str: &'a str,
-    status_banner: Option<&'a str>,
-) -> Element<'a, UiMessage> {
-    let palette = theme::palette(draft.theme_mode);
+pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
+    let SettingsViewCtx {
+        draft,
+        window_status,
+        edit_mode,
+        has_unsaved,
+        active_tab,
+        expanded_launcher_ids,
+        interval_input,
+        color_picker,
+        color_section_bounds,
+        config_path_str,
+        status_banner,
+    } = ctx;
+    let palette = theme::resolve(draft.theme_mode, &draft.theme);
 
     let monitor_label = if window_status.monitor_name.trim().is_empty() {
         if window_status.is_secondary_monitor {
@@ -762,6 +1107,7 @@ pub fn view<'a>(
             .spacing(4),
             Space::with_height(14),
             nav_item("General", SettingsTab::General, active_tab, palette),
+            nav_item("Appearance", SettingsTab::Appearance, active_tab, palette),
             nav_item("Layout", SettingsTab::Layout, active_tab, palette),
             nav_item(
                 "App Launcher",
@@ -806,6 +1152,9 @@ pub fn view<'a>(
 
     let main_tab_content = match active_tab {
         SettingsTab::General => view_general_tab(draft, interval_input, config_path_str, palette),
+        SettingsTab::Appearance => {
+            view_theme_tab(draft, color_picker, &color_section_bounds, palette)
+        }
         SettingsTab::Layout => view_layout_tab(draft, edit_mode, palette),
         SettingsTab::AppLauncher => view_launchers_tab(draft, expanded_launcher_ids, palette),
     };
@@ -933,4 +1282,22 @@ pub fn view<'a>(
     // window fully painted (opaque canvas background) so it never shows gaps.
     .style(theme::canvas_style(palette))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_groups_cover_every_field_exactly_once() {
+        let mut seen = Vec::new();
+        for group in COLOR_GROUPS {
+            seen.extend_from_slice(group.fields);
+        }
+        assert_eq!(seen.len(), ColorField::ALL.len());
+        for field in ColorField::ALL {
+            let count = seen.iter().filter(|f| **f == field).count();
+            assert_eq!(count, 1, "{:?} must appear exactly once", field);
+        }
+    }
 }

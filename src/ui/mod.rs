@@ -1,14 +1,17 @@
 pub mod clock;
+pub mod color_picker;
 pub mod icons;
 pub mod launcher;
 pub mod launcher_list;
 pub mod layout_editor;
 pub mod settings;
 pub mod telemetry;
+pub mod transparency_slider;
 pub mod visualizer;
 pub mod volume;
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
@@ -22,7 +25,7 @@ use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::config::{
     AppConfig, ClockFormat, DisplayMode, DropTarget, LauncherKind, MoveDirection, ThemeMode,
-    WidgetKind,
+    ThemeOverrides, WidgetKind,
 };
 use crate::theme::{self, AppPalette};
 use crate::types::{AudioState, TelemetrySnapshot, VisualizerSnapshot, WindowStatus};
@@ -31,8 +34,191 @@ use crate::types::{AudioState, TelemetrySnapshot, VisualizerSnapshot, WindowStat
 pub enum SettingsTab {
     #[default]
     General,
+    Appearance,
     Layout,
     AppLauncher,
+}
+
+/// One of the overridable palette colors in the Appearance tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorField {
+    Accent,
+    AccentHover,
+    AccentPressed,
+    AccentSecondary,
+    Background,
+    Card,
+    Elevated,
+    Hover,
+    BorderSubtle,
+    BorderStrong,
+    Text,
+    TextSecondary,
+    TextMuted,
+    Success,
+    Danger,
+}
+
+impl ColorField {
+    /// Grouped for the settings grid: accents, surfaces, borders, text, status.
+    pub const ALL: [ColorField; 15] = [
+        ColorField::Accent,
+        ColorField::AccentHover,
+        ColorField::AccentPressed,
+        ColorField::AccentSecondary,
+        ColorField::Background,
+        ColorField::Card,
+        ColorField::Elevated,
+        ColorField::Hover,
+        ColorField::BorderSubtle,
+        ColorField::BorderStrong,
+        ColorField::Text,
+        ColorField::TextSecondary,
+        ColorField::TextMuted,
+        ColorField::Success,
+        ColorField::Danger,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorField::Accent => "Accent",
+            ColorField::AccentHover => "Accent Hover",
+            ColorField::AccentPressed => "Accent Pressed",
+            ColorField::AccentSecondary => "Secondary",
+            ColorField::Background => "Background",
+            ColorField::Card => "Card",
+            ColorField::Elevated => "Elevated",
+            ColorField::Hover => "Hover",
+            ColorField::BorderSubtle => "Border Subtle",
+            ColorField::BorderStrong => "Border Strong",
+            ColorField::Text => "Text",
+            ColorField::TextSecondary => "Text Secondary",
+            ColorField::TextMuted => "Text Muted",
+            ColorField::Success => "Success",
+            ColorField::Danger => "Danger",
+        }
+    }
+
+    /// What the color actually shows up on, so the picker isn't guesswork.
+    pub fn description(self) -> &'static str {
+        match self {
+            ColorField::Accent => "Primary buttons, toggles, highlights, visualizer bars",
+            ColorField::AccentHover => "Accent shade when hovering primary buttons and toggles",
+            ColorField::AccentPressed => "Accent shade while holding a primary button",
+            ColorField::AccentSecondary => "Badges, launcher rings, visualizer bar tint",
+            ColorField::Background => {
+                "Dashboard canvas; also the acrylic tint under Transparency Mode"
+            }
+            ColorField::Card => "Widget card surfaces; also the card acrylic tint",
+            ColorField::Elevated => {
+                "Menus, popups and edit-overlay bars (translucent under Transparency Mode)"
+            }
+            ColorField::Hover => {
+                "Wash behind hovered rows and ghost buttons (translucent under Transparency Mode)"
+            }
+            ColorField::BorderSubtle => "Hairlines, card outlines, input borders",
+            ColorField::BorderStrong => "Emphasized borders and dividers",
+            ColorField::Text => "Headings and primary text",
+            ColorField::TextSecondary => "Labels and captions",
+            ColorField::TextMuted => "Hints, timestamps, footnotes",
+            ColorField::Success => "Positive states and OK indicators",
+            ColorField::Danger => "Delete buttons, error text and warnings",
+        }
+    }
+
+    pub fn get_from(self, o: &ThemeOverrides) -> Option<&String> {
+        match self {
+            ColorField::Accent => o.accent.as_ref(),
+            ColorField::AccentHover => o.accent_hover.as_ref(),
+            ColorField::AccentPressed => o.accent_pressed.as_ref(),
+            ColorField::AccentSecondary => o.accent_secondary.as_ref(),
+            ColorField::Background => o.background.as_ref(),
+            ColorField::Card => o.card.as_ref(),
+            ColorField::Elevated => o.elevated.as_ref(),
+            ColorField::Hover => o.hover.as_ref(),
+            ColorField::BorderSubtle => o.border_subtle.as_ref(),
+            ColorField::BorderStrong => o.border_strong.as_ref(),
+            ColorField::Text => o.text.as_ref(),
+            ColorField::TextSecondary => o.text_secondary.as_ref(),
+            ColorField::TextMuted => o.text_muted.as_ref(),
+            ColorField::Success => o.success.as_ref(),
+            ColorField::Danger => o.danger.as_ref(),
+        }
+    }
+
+    pub fn set_on(self, o: &mut ThemeOverrides, value: Option<String>) {
+        match self {
+            ColorField::Accent => o.accent = value,
+            ColorField::AccentHover => o.accent_hover = value,
+            ColorField::AccentPressed => o.accent_pressed = value,
+            ColorField::AccentSecondary => o.accent_secondary = value,
+            ColorField::Background => o.background = value,
+            ColorField::Card => o.card = value,
+            ColorField::Elevated => o.elevated = value,
+            ColorField::Hover => o.hover = value,
+            ColorField::BorderSubtle => o.border_subtle = value,
+            ColorField::BorderStrong => o.border_strong = value,
+            ColorField::Text => o.text = value,
+            ColorField::TextSecondary => o.text_secondary = value,
+            ColorField::TextMuted => o.text_muted = value,
+            ColorField::Success => o.success = value,
+            ColorField::Danger => o.danger = value,
+        }
+    }
+
+    /// The currently effective color for this field, from a resolved palette
+    /// (which already folds in config overrides and hover/pressed derivation).
+    pub fn read_effective(self, p: &AppPalette) -> iced::Color {
+        match self {
+            ColorField::Accent => p.accent_blue,
+            ColorField::AccentHover => p.accent_hover,
+            ColorField::AccentPressed => p.accent_pressed,
+            ColorField::AccentSecondary => p.accent_indigo,
+            ColorField::Background => p.bg_canvas,
+            ColorField::Card => p.bg_card,
+            ColorField::Elevated => p.bg_elevated,
+            ColorField::Hover => p.bg_hover,
+            ColorField::BorderSubtle => p.border_subtle,
+            ColorField::BorderStrong => p.border_strong,
+            ColorField::Text => p.text_primary,
+            ColorField::TextSecondary => p.text_secondary,
+            ColorField::TextMuted => p.text_muted,
+            ColorField::Success => p.accent_emerald,
+            ColorField::Danger => p.accent_danger,
+        }
+    }
+}
+
+/// UI state for the appearance color picker: which mode/field is being edited,
+/// the picker's current HSV (kept separately from the hex so hue survives
+/// drags through gray/black), and the sticky offset pinning the picker pane
+/// while the color section scrolls.
+#[derive(Debug, Clone, Copy)]
+pub struct ColorPickerState {
+    pub mode: ThemeMode,
+    pub field: ColorField,
+    pub hue: f32,
+    pub sat: f32,
+    pub val: f32,
+    pub sticky_offset: f32,
+}
+
+/// Everything the settings window view needs, bundled so the view functions
+/// don't take a dozen parameters.
+pub struct SettingsViewCtx<'a> {
+    pub draft: &'a AppConfig,
+    pub window_status: &'a WindowStatus,
+    pub edit_mode: bool,
+    pub has_unsaved: bool,
+    pub active_tab: SettingsTab,
+    pub expanded_launcher_ids: &'a HashSet<String>,
+    pub interval_input: &'a str,
+    pub color_picker: &'a ColorPickerState,
+    /// Shared probe target the Appearance tab writes its measured color-section
+    /// bounds into (for the sticky picker pane).
+    pub color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
+    pub config_path_str: &'a str,
+    pub status_banner: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,8 +251,35 @@ pub enum UiMessage {
     ResetLayout,
     SwitchSettingsTab(SettingsTab),
     SetThemeMode(ThemeMode),
+    /// Appearance tab: switch which theme mode's overrides the picker edits.
+    SelectAppearanceMode(ThemeMode),
+    /// Appearance tab: switch which palette color the picker edits.
+    SelectAppearanceField(ColorField),
+    /// The picker's hue ring was moved.
+    ColorPickedHue(f32),
+    /// The picker's saturation/value square was moved.
+    ColorPickedSv {
+        s: f32,
+        v: f32,
+    },
+    /// Remove the override on the currently selected field (falls back to the
+    /// built-in palette or derived hover/pressed).
+    ClearAppearanceField,
+    /// Remove all overrides for the mode currently being edited.
+    ResetAppearanceMode,
+    /// The Appearance tab's scrollable moved; keeps the picker pane pinned
+    /// within the color section. Carries the scroll offset and the viewport's
+    /// window-space top.
+    ColorAreaScrolled {
+        scroll_y: f32,
+        viewport_top: f32,
+    },
     /// Toggle the acrylic "frosted glass" backdrop behind the dashboard window.
     SetFrostedGlass(bool),
+    /// Transparency Mode: how much desktop shows through the canvas (0..=1).
+    SetBackgroundTransparency(f32),
+    /// Transparency Mode: how much desktop shows through cards/menus (0..=1).
+    SetCardTransparency(f32),
     SetClockFormat(ClockFormat),
     ToggleLaunchAtStartup(bool),
     SetTelemetryIntervalInput(String),
@@ -442,12 +655,19 @@ fn render_widget<'a>(
 }
 
 pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> {
-    // With frosted glass, backgrounds turn translucent black so the wallpaper
-    // shows through the widget cards; gaps paint nothing at all (fully clear).
+    // With frosted glass, the window surface is transparent and the gaps are
+    // painted here: the Background color at the configured background
+    // transparency (this IS the acrylic tint), while widget cards carry their
+    // own Card-color tint from the card slider.
     let palette = if vm.config.frosted_glass {
-        theme::palette_translucent(vm.config.theme_mode)
+        let base = theme::resolve(vm.config.theme_mode, &vm.config.theme);
+        theme::palette_translucent(
+            base,
+            vm.config.background_transparency,
+            vm.config.card_transparency,
+        )
     } else {
-        theme::palette(vm.config.theme_mode)
+        theme::resolve(vm.config.theme_mode, &vm.config.theme)
     };
     let scale = compute_dashboard_scale(vm.window_size);
     let outer_pad = (10.0 * scale).round().max(6.0);
@@ -507,31 +727,72 @@ pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> 
 
     container(main_row)
         .padding(outer_pad)
+        // Paint the canvas (Background color) across the whole window: opaque
+        // when frosted glass is off (matches program_appearance), and the
+        // translucent acrylic tint in the gaps when it's on.
+        .style(theme::canvas_style(palette))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
 }
 
-pub fn view_settings<'a>(
-    draft: &'a AppConfig,
-    window_status: &'a WindowStatus,
-    edit_mode: bool,
-    has_unsaved: bool,
-    active_tab: SettingsTab,
-    expanded_launcher_ids: &'a HashSet<String>,
-    interval_input: &'a str,
-    config_path_str: &'a str,
-    status_banner: Option<&'a str>,
-) -> Element<'a, UiMessage> {
-    settings::view(
-        draft,
-        window_status,
-        edit_mode,
-        has_unsaved,
-        active_tab,
-        expanded_launcher_ids,
-        interval_input,
-        config_path_str,
-        status_banner,
-    )
+pub fn view_settings(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
+    settings::view(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::palette;
+
+    #[test]
+    fn color_field_set_get_and_effective_round_trip() {
+        let mut o = ThemeOverrides::default();
+        for field in ColorField::ALL {
+            assert!(field.get_from(&o).is_none());
+            field.set_on(&mut o, Some("#123456".into()));
+            assert_eq!(field.get_from(&o).map(String::as_str), Some("#123456"));
+            field.set_on(&mut o, None);
+            assert!(field.get_from(&o).is_none());
+        }
+
+        // read_effective maps each field onto a distinct built-in palette entry.
+        let p = palette(ThemeMode::Dark);
+        assert_eq!(ColorField::Accent.read_effective(&p), p.accent_blue);
+        assert_eq!(ColorField::AccentHover.read_effective(&p), p.accent_hover);
+        assert_eq!(
+            ColorField::AccentPressed.read_effective(&p),
+            p.accent_pressed
+        );
+        assert_eq!(
+            ColorField::AccentSecondary.read_effective(&p),
+            p.accent_indigo
+        );
+        assert_eq!(ColorField::Background.read_effective(&p), p.bg_canvas);
+        assert_eq!(ColorField::Card.read_effective(&p), p.bg_card);
+        assert_eq!(ColorField::Elevated.read_effective(&p), p.bg_elevated);
+        assert_eq!(ColorField::Hover.read_effective(&p), p.bg_hover);
+        assert_eq!(ColorField::BorderSubtle.read_effective(&p), p.border_subtle);
+        assert_eq!(ColorField::BorderStrong.read_effective(&p), p.border_strong);
+        assert_eq!(ColorField::Text.read_effective(&p), p.text_primary);
+        assert_eq!(
+            ColorField::TextSecondary.read_effective(&p),
+            p.text_secondary
+        );
+        assert_eq!(ColorField::TextMuted.read_effective(&p), p.text_muted);
+        assert_eq!(ColorField::Success.read_effective(&p), p.accent_emerald);
+        assert_eq!(ColorField::Danger.read_effective(&p), p.accent_danger);
+
+        // Every field has a non-empty label and description, and the
+        // descriptions are unique so each color explains something distinct.
+        let descriptions: Vec<_> = ColorField::ALL.iter().map(|f| f.description()).collect();
+        for field in ColorField::ALL {
+            assert!(!field.label().is_empty());
+            assert!(!field.description().is_empty());
+        }
+        let mut sorted = descriptions.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), descriptions.len());
+    }
 }

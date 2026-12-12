@@ -3,7 +3,7 @@ use iced::theme::Palette;
 use iced::widget::{button, container, overlay, pick_list, text_input, toggler};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
 
-use crate::config::ThemeMode;
+use crate::config::{ThemeCustomization, ThemeMode};
 
 pub const APP_FONT: Font = Font::with_name("Montserrat");
 
@@ -11,7 +11,7 @@ pub fn font_weight(weight: iced::font::Weight) -> Font {
     Font { weight, ..APP_FONT }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppPalette {
     pub is_dark: bool,
     pub bg_canvas: Color,
@@ -78,26 +78,33 @@ pub fn palette(mode: ThemeMode) -> AppPalette {
     }
 }
 
-/// Palette variant used when frosted glass is enabled: the window is fully
-/// transparent (no blur) so the desktop wallpaper shows through sharply — gaps
-/// paint nothing at all, and widget cards are translucent (bg_card at 0.8,
-/// bg_hover at 0.62 alpha) so the wallpaper reads through them.
+/// Palette variant used when frosted glass is enabled: the window surface is
+/// transparent so the desktop wallpaper shows through the gaps, and widget
+/// surfaces are drawn translucent. Unlike the older hardcoded black washes,
+/// the acrylic tint IS the configured palette color — i.e. the resolved
+/// Background/Card colors (including any user overrides) shown through at the
+/// configured transparency, so a purple Background makes a purple acrylic.
 /// Text/accent colors stay fully opaque for readability.
-pub fn palette_translucent(mode: ThemeMode) -> AppPalette {
-    let p = palette(mode);
+pub fn palette_translucent(
+    base: AppPalette,
+    background_transparency: f32,
+    card_transparency: f32,
+) -> AppPalette {
+    let t = |v: f32| v.clamp(0.0, 1.0);
+    let p = base;
     AppPalette {
-        bg_canvas: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-        bg_card: Color::from_rgba(0.0, 0.0, 0.0, 0.8),
-        bg_elevated: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
-        bg_hover: Color::from_rgba(0.0, 0.0, 0.0, 0.62),
+        bg_canvas: with_alpha(p.bg_canvas, 1.0 - t(background_transparency)),
+        bg_card: with_alpha(p.bg_card, 1.0 - t(card_transparency)),
+        bg_elevated: with_alpha(p.bg_elevated, 1.0 - t(card_transparency)),
+        bg_hover: with_alpha(p.bg_hover, 1.0 - t(card_transparency)),
         border_subtle: with_alpha(p.border_subtle, 0.8),
         border_strong: with_alpha(p.border_strong, 0.8),
         ..p
     }
 }
 
-pub fn app_theme(mode: ThemeMode) -> Theme {
-    let p = palette(mode);
+pub fn app_theme(mode: ThemeMode, custom: &ThemeCustomization) -> Theme {
+    let p = resolve(mode, custom);
     Theme::custom(
         match mode {
             ThemeMode::Dark => "XeneonDark".to_string(),
@@ -160,6 +167,185 @@ pub fn with_alpha(color: Color, alpha: f32) -> Color {
         a: alpha.clamp(0.0, 1.0),
         ..color
     }
+}
+
+/// Converts to HSV (h, s, v each in 0..=1). Used by the appearance color picker.
+pub fn rgb_to_hsv(c: Color) -> (f32, f32, f32) {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let d = max - min;
+    let v = max;
+    if d.abs() < f32::EPSILON || max.abs() < f32::EPSILON {
+        return (0.0, 0.0, v);
+    }
+    let s = d / max;
+    let h = if (max - c.r).abs() < f32::EPSILON {
+        (c.g - c.b) / d
+    } else if (max - c.g).abs() < f32::EPSILON {
+        2.0 + (c.b - c.r) / d
+    } else {
+        4.0 + (c.r - c.g) / d
+    } / 6.0;
+    ((h + 1.0) % 1.0, s, v)
+}
+
+/// Converts HSV (h, s, v each in 0..=1) back to a color.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor();
+    let f = h - i;
+    let (r, g, b) = match (i as u8) % 6 {
+        0 => (v, v * (1.0 - s * (1.0 - f)), v * (1.0 - s)),
+        1 => (v * (1.0 - s * f), v, v * (1.0 - s)),
+        2 => (v * (1.0 - s), v, v * (1.0 - s * (1.0 - f))),
+        3 => (v * (1.0 - s), v * (1.0 - s * f), v),
+        4 => (v * (1.0 - s * (1.0 - f)), v * (1.0 - s), v),
+        _ => (v, v * (1.0 - s), v * (1.0 - s * f)),
+    };
+    Color::from_rgb(r, g, b)
+}
+
+/// Formats an opaque color as `#RRGGBB` (the config-file override format).
+pub fn color_to_hex(c: Color) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        (c.r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (c.g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (c.b * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Resolves the palette for `mode`, applying the config's `[theme]` color
+/// overrides on top of the built-in palette. Colors that are absent from the
+/// overrides, or whose hex fails to parse, fall back to the built-in value.
+/// When `accent` is set without explicit `accent_hover`/`accent_pressed`,
+/// those are derived from it by stepping the HSL lightness down.
+pub fn resolve(mode: ThemeMode, custom: &ThemeCustomization) -> AppPalette {
+    let mut p = palette(mode);
+    let Some(o) = custom.overrides_for(mode) else {
+        return p;
+    };
+
+    let parse = |hex: &Option<String>| hex.as_deref().and_then(parse_hex_color);
+
+    if let Some(accent) = parse(&o.accent) {
+        p.accent_blue = accent;
+        if o.accent_hover.is_none() {
+            p.accent_hover = darken(accent, 0.13);
+        }
+        if o.accent_pressed.is_none() {
+            p.accent_pressed = darken(accent, 0.24);
+        }
+    }
+    if let Some(hover) = parse(&o.accent_hover) {
+        p.accent_hover = hover;
+    }
+    if let Some(pressed) = parse(&o.accent_pressed) {
+        p.accent_pressed = pressed;
+    }
+    if let Some(secondary) = parse(&o.accent_secondary) {
+        p.accent_indigo = secondary;
+    }
+    if let Some(v) = parse(&o.elevated) {
+        p.bg_elevated = v;
+    }
+    if let Some(v) = parse(&o.hover) {
+        p.bg_hover = v;
+    }
+    if let Some(v) = parse(&o.border_subtle) {
+        p.border_subtle = v;
+    }
+    if let Some(v) = parse(&o.border_strong) {
+        p.border_strong = v;
+    }
+    if let Some(v) = parse(&o.text) {
+        p.text_primary = v;
+    }
+    if let Some(v) = parse(&o.text_secondary) {
+        p.text_secondary = v;
+    }
+    if let Some(v) = parse(&o.text_muted) {
+        p.text_muted = v;
+    }
+    if let Some(v) = parse(&o.success) {
+        p.accent_emerald = v;
+    }
+    if let Some(v) = parse(&o.danger) {
+        p.accent_danger = v;
+    }
+    if let Some(bg) = parse(&o.background) {
+        p.bg_canvas = bg;
+    }
+    if let Some(card) = parse(&o.card) {
+        p.bg_card = card;
+    }
+    p
+}
+
+/// Steps a color's HSL lightness down by `amount` (clamped to a floor so the
+/// result never collapses to pure black), keeping hue and saturation intact.
+fn darken(color: Color, amount: f32) -> Color {
+    let (h, s, l) = rgb_to_hsl(color);
+    hsl_to_rgb(h, s, (l - amount).clamp(0.06, 1.0))
+}
+
+fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - c.r).abs() < f32::EPSILON {
+        (c.g - c.b) / d + if c.g < c.b { 6.0 } else { 0.0 }
+    } else if (max - c.g).abs() < f32::EPSILON {
+        (c.b - c.r) / d + 2.0
+    } else {
+        (c.r - c.g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 1.0 / 2.0 {
+        return q;
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    p
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
+    if s.abs() < f32::EPSILON {
+        return Color::from_rgb(l, l, l);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    Color::from_rgb(
+        hue_to_rgb(p, q, h + 1.0 / 3.0),
+        hue_to_rgb(p, q, h),
+        hue_to_rgb(p, q, h - 1.0 / 3.0),
+    )
 }
 
 pub fn canvas_style(p: AppPalette) -> impl Fn(&Theme) -> container::Style {
@@ -451,6 +637,7 @@ pub fn toggler_style(p: AppPalette) -> impl Fn(&Theme, toggler::Status) -> toggl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ThemeOverrides;
 
     #[test]
     fn parse_hex_color_valid_formats() {
@@ -480,5 +667,163 @@ mod tests {
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("#GGGGGG"), None);
         assert_eq!(parse_hex_color("not-a-color"), None);
+    }
+
+    fn accent_luma(c: Color) -> f32 {
+        0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    }
+
+    #[test]
+    fn resolve_without_overrides_matches_builtin() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = resolve(mode, &ThemeCustomization::default());
+            assert_eq!(p, palette(mode));
+        }
+        // A mode with no overrides leaves the other mode's palette untouched.
+        let custom = ThemeCustomization {
+            dark: Some(ThemeOverrides {
+                accent: Some("#FF0000".into()),
+                ..ThemeOverrides::default()
+            }),
+            light: None,
+        };
+        assert_eq!(
+            resolve(ThemeMode::Light, &custom).accent_blue,
+            palette(ThemeMode::Light).accent_blue
+        );
+    }
+
+    #[test]
+    fn resolve_applies_overrides_and_derives_hover_pressed() {
+        let custom = ThemeCustomization {
+            dark: Some(ThemeOverrides {
+                accent: Some("#A855F7".into()),
+                background: Some("#12081F".into()),
+                card: Some("#1A0F2E".into()),
+                accent_secondary: Some("#22D3EE".into()),
+                elevated: Some("#2A1840".into()),
+                hover: Some("#33204E".into()),
+                border_subtle: Some("#3A2558".into()),
+                border_strong: Some("#4A3070".into()),
+                text: Some("#F5EFFF".into()),
+                text_secondary: Some("#C4B5FD".into()),
+                text_muted: Some("#8B7BB8".into()),
+                success: Some("#34D399".into()),
+                danger: Some("#F87171".into()),
+                ..ThemeOverrides::default()
+            }),
+            light: None,
+        };
+        let p = resolve(ThemeMode::Dark, &custom);
+
+        let hex = |s: &str| parse_hex_color(s).unwrap();
+        assert_eq!(p.accent_blue, hex("#A855F7"));
+        assert_eq!(p.bg_canvas, hex("#12081F"));
+        assert_eq!(p.bg_card, hex("#1A0F2E"));
+        assert_eq!(p.accent_indigo, hex("#22D3EE"));
+        assert_eq!(p.bg_elevated, hex("#2A1840"));
+        assert_eq!(p.bg_hover, hex("#33204E"));
+        assert_eq!(p.border_subtle, hex("#3A2558"));
+        assert_eq!(p.border_strong, hex("#4A3070"));
+        assert_eq!(p.text_primary, hex("#F5EFFF"));
+        assert_eq!(p.text_secondary, hex("#C4B5FD"));
+        assert_eq!(p.text_muted, hex("#8B7BB8"));
+        assert_eq!(p.accent_emerald, hex("#34D399"));
+        assert_eq!(p.accent_danger, hex("#F87171"));
+
+        // Derived hover/pressed are strictly darker than the custom accent.
+        assert!(accent_luma(p.accent_hover) < accent_luma(p.accent_blue));
+        assert!(accent_luma(p.accent_pressed) < accent_luma(p.accent_hover));
+    }
+
+    #[test]
+    fn resolve_explicit_hover_pressed_win_and_bad_hex_falls_back() {
+        let custom = ThemeCustomization {
+            dark: Some(ThemeOverrides {
+                accent: Some("#A855F7".into()),
+                accent_hover: Some("#C084FC".into()),
+                accent_pressed: Some("#D8B4FE".into()),
+                background: Some("#ZZZZZZ".into()),
+                ..ThemeOverrides::default()
+            }),
+            light: None,
+        };
+        let p = resolve(ThemeMode::Dark, &custom);
+        assert_eq!(p.accent_hover, parse_hex_color("#C084FC").unwrap());
+        assert_eq!(p.accent_pressed, parse_hex_color("#D8B4FE").unwrap());
+        assert_eq!(
+            p.bg_canvas,
+            palette(ThemeMode::Dark).bg_canvas,
+            "bad hex falls back"
+        );
+    }
+
+    #[test]
+    fn translucent_palette_tints_from_configured_colors() {
+        let base = palette(ThemeMode::Dark);
+        let p = palette_translucent(base, 0.65, 0.2);
+        // Alphas mirror the configured transparency (1 - t).
+        assert!((p.bg_canvas.a - 0.35).abs() < 1e-4);
+        assert!((p.bg_card.a - 0.8).abs() < 1e-4);
+        assert!((p.bg_elevated.a - 0.8).abs() < 1e-4);
+        assert!((p.bg_hover.a - 0.8).abs() < 1e-4);
+        // The tint is the configured color (not a hardcoded black wash).
+        assert!((p.bg_canvas.r - base.bg_canvas.r).abs() < 1e-5);
+        assert!((p.bg_card.g - base.bg_card.g).abs() < 1e-5);
+        // Out-of-range values clamp.
+        let p = palette_translucent(base, 5.0, -1.0);
+        assert!((p.bg_canvas.a - 0.0).abs() < 1e-4);
+        assert!((p.bg_card.a - 1.0).abs() < 1e-4);
+        // Text and accents stay fully opaque for readability.
+        assert!((p.text_primary.a - 1.0).abs() < 1e-4);
+        assert!((p.accent_blue.a - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hsv_round_trip_preserves_color() {
+        let samples = [
+            (0.231, 0.510, 0.965),
+            (0.953, 0.957, 0.965),
+            (0.5, 0.5, 0.5),
+            (1.0, 1.0, 1.0),
+            (0.0, 0.0, 0.0),
+            (0.043, 0.055, 0.078),
+        ];
+        for (r, g, b) in samples {
+            let c = Color::from_rgb(r, g, b);
+            let (h, s, v) = rgb_to_hsv(c);
+            let back = hsv_to_rgb(h, s, v);
+            assert!((back.r - c.r).abs() < 1e-4);
+            assert!((back.g - c.g).abs() < 1e-4);
+            assert!((back.b - c.b).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn hsv_primary_hues_map_to_expected_colors() {
+        let red = hsv_to_rgb(0.0, 1.0, 1.0);
+        let green = hsv_to_rgb(1.0 / 3.0, 1.0, 1.0);
+        let blue = hsv_to_rgb(2.0 / 3.0, 1.0, 1.0);
+        assert!((red.r - 1.0).abs() < 1e-5 && red.g.abs() < 1e-5 && red.b.abs() < 1e-5);
+        assert!(green.r.abs() < 1e-5 && (green.g - 1.0).abs() < 1e-5 && green.b.abs() < 1e-5);
+        assert!(blue.r.abs() < 1e-5 && blue.g.abs() < 1e-5 && (blue.b - 1.0).abs() < 1e-5);
+        // Gray colors carry no hue.
+        let (h, s, v) = rgb_to_hsv(Color::from_rgb(0.5, 0.5, 0.5));
+        assert!((s - 0.0).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+        assert!(h.abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_to_hex_round_trips_through_parse() {
+        let c = parse_hex_color("#3B82F6").unwrap();
+        assert_eq!(color_to_hex(c), "#3B82F6");
+        let picked = hsv_to_rgb(0.55, 0.7, 0.9);
+        let hex = color_to_hex(picked);
+        let reparsed = parse_hex_color(&hex).unwrap();
+        // Hex quantizes to 8 bits per channel; f32 representation can push a
+        // value just past the rounding boundary, so allow one full step.
+        assert!((reparsed.r - picked.r).abs() < 1.0 / 255.0);
+        assert!((reparsed.g - picked.g).abs() < 1.0 / 255.0);
+        assert!((reparsed.b - picked.b).abs() < 1.0 / 255.0);
     }
 }
