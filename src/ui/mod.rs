@@ -203,6 +203,20 @@ pub struct ColorPickerState {
     pub sticky_offset: f32,
 }
 
+impl ColorPickerState {
+    /// Moves the picker's thumbs onto `color`. Hue is kept when the color
+    /// carries none (gray/black), so the ring does not jump while such a
+    /// color is selected.
+    pub fn follow_color(&mut self, color: iced::Color) {
+        let (h, s, v) = theme::rgb_to_hsv(color);
+        self.sat = s;
+        self.val = v;
+        if s > 0.02 && v > 0.02 {
+            self.hue = h;
+        }
+    }
+}
+
 /// Everything the settings window view needs, bundled so the view functions
 /// don't take a dozen parameters.
 pub struct SettingsViewCtx<'a> {
@@ -214,6 +228,9 @@ pub struct SettingsViewCtx<'a> {
     pub expanded_launcher_ids: &'a HashSet<String>,
     pub interval_input: &'a str,
     pub color_picker: &'a ColorPickerState,
+    /// Text currently being typed into the picker's hex box, if any. `None`
+    /// makes the box show the canonical hex of the selected color instead.
+    pub color_hex_input: Option<&'a str>,
     /// Shared probe target the Appearance tab writes its measured color-section
     /// bounds into (for the sticky picker pane).
     pub color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
@@ -262,6 +279,12 @@ pub enum UiMessage {
         s: f32,
         v: f32,
     },
+    /// The hex box under the picker was edited. Carries the text exactly as
+    /// typed; a complete `#RRGGBB` / `#RRGGBBAA` code is applied straight away.
+    ColorHexTyped(String),
+    /// Enter was pressed in the hex box: applies what was typed (the `#RGB`
+    /// shorthand included) and puts the box back to the canonical code.
+    ColorHexSubmitted,
     /// Remove the override on the currently selected field (falls back to the
     /// built-in palette or derived hover/pressed).
     ClearAppearanceField,
@@ -794,5 +817,46 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), descriptions.len());
+    }
+
+    #[test]
+    fn picker_follows_a_color_exactly_and_keeps_hue_on_grays() {
+        for hex in [
+            "#3B82F6", "#FFFFFF", "#000000", "#10B981", "#EF4444", "#1C2331", "#808080",
+        ] {
+            let color = theme::parse_hex_color(hex).expect("sample hex should parse");
+            let mut picker = ColorPickerState {
+                mode: ThemeMode::Dark,
+                field: ColorField::Accent,
+                hue: 0.33,
+                sat: 0.5,
+                val: 0.5,
+                sticky_offset: 0.0,
+            };
+            picker.follow_color(color);
+
+            // The thumbs now describe that exact color: the picker's HSV → RGB
+            // conversion reproduces the code that was typed, digit for digit,
+            // so a following nudge of a thumb starts from the same color.
+            let back = theme::hsv_to_rgb(picker.hue, picker.sat, picker.val);
+            assert_eq!(theme::color_to_hex(back), hex);
+        }
+
+        // Grays have no hue to offer: the previous one survives.
+        let mut picker = ColorPickerState {
+            mode: ThemeMode::Dark,
+            field: ColorField::Accent,
+            hue: 0.33,
+            sat: 0.5,
+            val: 0.5,
+            sticky_offset: 0.0,
+        };
+        picker.follow_color(theme::parse_hex_color("#808080").unwrap());
+        assert!((picker.hue - 0.33).abs() < 1e-5);
+        assert!(picker.sat.abs() < 1e-5);
+
+        // A colored one takes over the hue as well.
+        picker.follow_color(theme::parse_hex_color("#FF0000").unwrap());
+        assert!(picker.hue.abs() < 1e-5 || (picker.hue - 1.0).abs() < 1e-5);
     }
 }

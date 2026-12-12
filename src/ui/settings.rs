@@ -37,6 +37,16 @@ const KIND_OPTIONS: [KindOption; 3] = [
 /// Vertical gap between launcher cards in the Settings list.
 const LAUNCHER_CARD_GAP: f32 = 12.0;
 
+/// Text size shared by the hex box and the action buttons in the picker card.
+const PICKER_ROW_TEXT: f32 = 12.0;
+/// Vertical padding shared by the hex box and the action buttons, which is
+/// what makes those two rows the same height.
+const PICKER_ROW_PAD_Y: f32 = 5.0;
+/// Padding of the picker card itself.
+const PICKER_CARD_PAD: f32 = 10.0;
+/// Spacing between the rows inside the picker card.
+const PICKER_CARD_SPACING: f32 = 8.0;
+
 fn hairline(palette: AppPalette) -> Element<'static, UiMessage> {
     container(Space::new(Length::Fill, 1.0))
         .width(Length::Fill)
@@ -456,6 +466,45 @@ fn launcher_card<'a>(
     card
 }
 
+/// Whether the hex box's content is acceptable as it stands: a color in any
+/// form [`theme::parse_hex_color`] takes, or the start of one that is still
+/// being typed. Only text that could never become a color — a character that
+/// is not a hex digit, or more digits than `RRGGBBAA` — is flagged.
+fn hex_box_is_valid(text: &str) -> bool {
+    if theme::parse_hex_color(text).is_some() {
+        return true;
+    }
+    let trimmed = text.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    raw.len() <= 8 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The picker's hex box: a text input showing either the text being typed or
+/// the canonical `#RRGGBB` of the selected color. A complete code applies as
+/// soon as it is typed and Enter applies the rest (see `ColorHexTyped`); text
+/// that can never be a color turns the field red until it is fixed.
+fn hex_box<'a>(text: &str, valid: bool, palette: AppPalette) -> Element<'a, UiMessage> {
+    // The input copies `text`; the element only borrows `palette`.
+    let normal = theme::text_input_style(palette);
+    let invalid = theme::text_input_invalid_style(palette);
+    text_input("#RRGGBB", text)
+        .on_input(UiMessage::ColorHexTyped)
+        .on_submit(UiMessage::ColorHexSubmitted)
+        // As tall as the action row below it (same text size and vertical
+        // padding), so the card keeps an even rhythm.
+        .size(PICKER_ROW_TEXT)
+        .padding([PICKER_ROW_PAD_Y, 8.0])
+        .width(Length::Fill)
+        .style(move |theme, status| {
+            if valid {
+                normal(theme, status)
+            } else {
+                invalid(theme, status)
+            }
+        })
+        .into()
+}
+
 /// Theme tab: theme mode, transparency mode, and per-mode palette overrides
 /// edited with a circular HSV picker. The settings palette itself is resolved
 /// from the draft, so every change previews live across the whole settings
@@ -463,6 +512,7 @@ fn launcher_card<'a>(
 fn view_theme_tab<'a>(
     draft: &'a AppConfig,
     picker: &ColorPickerState,
+    hex_text: Option<&'a str>,
     color_section_bounds: &Arc<Mutex<Option<(f32, f32)>>>,
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
@@ -598,66 +648,73 @@ fn view_theme_tab<'a>(
         groups_col = groups_col.push(grid);
     }
 
-    // Sticky picker pane (right column): pinned near the viewport top while
-    // the color section scrolls, capped at the section's bottom edge. The
-    // probe measures the pane's laid-out bounds for that computation.
-    let probe = color_picker::BoundsProbe {
-        cell: Arc::clone(color_section_bounds),
-    };
-    let probe_element: Element<UiMessage> = probe.into();
-    // The probe is layered under the pane content (Stack) so it measures the
-    // full pane height even while the sticky offset pushes the card down.
-    let pane_content: Element<UiMessage> = column![
-            Space::with_height(Length::Fixed(picker.sticky_offset)),
-            container(
-                column![
-                    color_picker::ColorPickerWidget::new(
-                        (picker.hue, picker.sat, picker.val),
-                        palette,
-                    ),
-                    text(effective_hex).size(12).color(palette.text_secondary),
-                    row![
-                        button(
-                            text("Clear Override")
-                                .size(12)
-                                .color(palette.accent_danger)
-                                .font(theme::font_weight(iced::font::Weight::Medium))
-                        )
-                        .padding([5, 10])
-                        .style(theme::danger_ghost_button_style(palette))
-                        .on_press_maybe(has_override.then_some(UiMessage::ClearAppearanceField)),
-                        button(
-                            text(format!("Reset {}", mode_label))
-                                .size(12)
-                                .color(palette.text_secondary)
-                                .font(theme::font_weight(iced::font::Weight::Medium))
-                        )
-                        .padding([5, 10])
-                        .style(theme::ghost_button_style(palette))
-                        .on_press_maybe(any_override.then_some(UiMessage::ResetAppearanceMode)),
-                    ]
-                    .spacing(6),
+    // Sticky picker pane (right column): pinned near the viewport top while the
+    // color section scrolls, capped at the section's bottom edge. A spacer
+    // above the card does the pinning; its height comes back from the app,
+    // which works it out from the probe further down.
+    let hex_shown = hex_text.unwrap_or(effective_hex.as_str());
+    let hex_valid = hex_text.is_none_or(hex_box_is_valid);
+    let picker_pane = column![
+        Space::with_height(Length::Fixed(picker.sticky_offset)),
+        container(
+            column![
+                color_picker::ColorPickerWidget::new(
+                    (picker.hue, picker.sat, picker.val),
+                    palette,
+                ),
+                hex_box(hex_shown, hex_valid, palette),
+                row![
+                    button(
+                        text("Clear Override")
+                            .size(PICKER_ROW_TEXT)
+                            .color(palette.accent_danger)
+                            .font(theme::font_weight(iced::font::Weight::Medium))
+                    )
+                    .padding([PICKER_ROW_PAD_Y, 10.0])
+                    .style(theme::danger_ghost_button_style(palette))
+                    .on_press_maybe(has_override.then_some(UiMessage::ClearAppearanceField)),
+                    button(
+                        text(format!("Reset {}", mode_label))
+                            .size(PICKER_ROW_TEXT)
+                            .color(palette.text_secondary)
+                            .font(theme::font_weight(iced::font::Weight::Medium))
+                    )
+                    .padding([PICKER_ROW_PAD_Y, 10.0])
+                    .style(theme::ghost_button_style(palette))
+                    .on_press_maybe(any_override.then_some(UiMessage::ResetAppearanceMode)),
                 ]
-                .spacing(8)
-                .align_x(Horizontal::Center)
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .height(Length::Fixed(color_picker::PICKER_CARD_HEIGHT))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(palette.bg_elevated)),
-                border: iced::Border {
-                    color: palette.border_subtle,
-                    width: 1.0,
-                    radius: iced::border::Radius::from(12.0),
-                },
-                ..Default::default()
-            })
-        ]
-    .width(Length::Fill)
+                .spacing(6),
+            ]
+            .spacing(PICKER_CARD_SPACING)
+            .align_x(Horizontal::Center)
+        )
+        .padding(PICKER_CARD_PAD)
+        .width(Length::Fill)
+        // The card's height feeds the sticky computation (`PICKER_CARD_HEIGHT`).
+        // Its content is top-aligned and comes to roughly 307px, so it fits.
+        .height(Length::Fixed(color_picker::PICKER_CARD_HEIGHT))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elevated)),
+            border: iced::Border {
+                color: palette.border_subtle,
+                width: 1.0,
+                radius: iced::border::Radius::from(12.0),
+            },
+            ..Default::default()
+        }),
+    ]
+    .width(Length::Fixed(color_picker::SIZE + 20.0));
+
+    // The probe is layered over the color-card column so it reports the
+    // section's natural bounds — that column never holds the sticky spacer, so
+    // what it measures does not change as the picker is pinned. It must stay
+    // the Stack's *second* child; see `color_picker::BoundsProbe` for why.
+    let probe: Element<UiMessage> = color_picker::BoundsProbe {
+        cell: Arc::clone(color_section_bounds),
+    }
     .into();
-    let picker_pane = iced::widget::Stack::with_children(vec![probe_element, pane_content])
-        .width(Length::Fixed(color_picker::SIZE + 20.0));
+    let color_cards =
+        iced::widget::Stack::with_children(vec![groups_col.into(), probe]).width(Length::Fill);
 
     scrollable(
         column![
@@ -673,7 +730,7 @@ fn view_theme_tab<'a>(
                 .font(theme::font_weight(iced::font::Weight::Semibold)),
             mode_row,
             hairline(palette),
-            row![groups_col, picker_pane]
+            row![color_cards, picker_pane]
                 .spacing(16)
                 .width(Length::Fill),
         ]
@@ -1077,6 +1134,7 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
         expanded_launcher_ids,
         interval_input,
         color_picker,
+        color_hex_input,
         color_section_bounds,
         config_path_str,
         status_banner,
@@ -1152,9 +1210,13 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
 
     let main_tab_content = match active_tab {
         SettingsTab::General => view_general_tab(draft, interval_input, config_path_str, palette),
-        SettingsTab::Appearance => {
-            view_theme_tab(draft, color_picker, &color_section_bounds, palette)
-        }
+        SettingsTab::Appearance => view_theme_tab(
+            draft,
+            color_picker,
+            color_hex_input,
+            &color_section_bounds,
+            palette,
+        ),
         SettingsTab::Layout => view_layout_tab(draft, edit_mode, palette),
         SettingsTab::AppLauncher => view_launchers_tab(draft, expanded_launcher_ids, palette),
     };
@@ -1265,11 +1327,9 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
     .padding([24, 28])
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(palette.bg_card)),
-        text_color: Some(palette.text_primary),
-        ..Default::default()
-    });
+    // The same canvas color as the sidebar: the settings window reads as one
+    // surface, and only the cards and controls on top of it provide contrast.
+    .style(theme::canvas_style(palette));
 
     container(
         row![sidebar, vertical_hairline(palette), content_pane]
@@ -1298,6 +1358,118 @@ mod tests {
         for field in ColorField::ALL {
             let count = seen.iter().filter(|f| **f == field).count();
             assert_eq!(count, 1, "{:?} must appear exactly once", field);
+        }
+    }
+
+    #[test]
+    fn hex_box_only_flags_text_that_could_never_be_a_color() {
+        // A color in any form `parse_hex_color` takes is fine...
+        for valid in [
+            "#3B82F6",
+            "3b82f6",
+            "  #3B82F6  ",
+            "#3B82F680",
+            "#F80",
+            "F80",
+        ] {
+            assert!(hex_box_is_valid(valid), "{valid:?}");
+        }
+        // ...and so is the beginning of one: typing a code character by
+        // character must not flash red on the way.
+        for partial in ["", "   ", "#", "#3", "3B8", "3B82F", "#3B82F6", "3B82F68"] {
+            assert!(hex_box_is_valid(partial), "{partial:?}");
+        }
+        // What can never become a color is flagged.
+        for invalid in [
+            "#-12345",
+            "+B82F6",
+            "#3B82F6;",
+            "#FF 000",
+            "rgb(59, 130, 246)",
+            "123456789",
+            "#123456789",
+        ] {
+            assert!(!hex_box_is_valid(invalid), "{invalid:?}");
+        }
+    }
+
+    /// Height of one row of the picker card (hex box or action row): a single
+    /// line of text plus its vertical padding, laid out the way iced sizes a
+    /// text input and a button.
+    fn picker_row_height() -> f32 {
+        let line =
+            iced::widget::text::LineHeight::default().to_absolute(iced::Pixels(PICKER_ROW_TEXT));
+        line.0 + 2.0 * PICKER_ROW_PAD_Y
+    }
+
+    #[test]
+    fn picker_card_content_fits_its_fixed_height() {
+        // `PICKER_CARD_HEIGHT` is baked into the sticky-pin computation, so the
+        // card cannot simply grow when something is added to it: its content
+        // — picker, hex box, action row — has to stay inside.
+        let content = color_picker::SIZE + 2.0 * PICKER_CARD_SPACING + 2.0 * picker_row_height();
+        let total = content + 2.0 * PICKER_CARD_PAD;
+        assert!(
+            total <= color_picker::PICKER_CARD_HEIGHT,
+            "picker card content is {total}px tall"
+        );
+        // Snug, not accidental: a spare of more than a few pixels means the
+        // card height has drifted away from its content.
+        assert!(
+            color_picker::PICKER_CARD_HEIGHT - total <= 2.0 * PICKER_CARD_SPACING,
+            "picker card has {}px of unused height",
+            color_picker::PICKER_CARD_HEIGHT - total
+        );
+    }
+
+    /// Building the widget tree needs no renderer (only laying it out and
+    /// drawing it does), so every tab can be constructed in a plain test.
+    #[test]
+    fn settings_view_builds_for_every_tab_and_hex_box_state() {
+        use crate::types::WindowStatus;
+
+        let config = AppConfig::default();
+        let window_status = WindowStatus::default();
+        let expanded = HashSet::new();
+        let picker = ColorPickerState {
+            mode: config.theme_mode,
+            field: ColorField::Accent,
+            hue: 0.6,
+            sat: 0.7,
+            val: 0.9,
+            sticky_offset: 42.0,
+        };
+        let bounds = Arc::new(Mutex::new(None));
+
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Appearance,
+            SettingsTab::Layout,
+            SettingsTab::AppLauncher,
+        ] {
+            // No typed text, a complete code, a half-typed one and junk: the
+            // hex box takes a different style path for each.
+            for (hex, unsaved) in [
+                (None, false),
+                (Some("#A855F7"), true),
+                (Some("3B8"), true),
+                (Some("not a color"), false),
+            ] {
+                drop(view(SettingsViewCtx {
+                    draft: &config,
+                    window_status: &window_status,
+                    edit_mode: false,
+                    has_unsaved: unsaved,
+                    active_tab: tab,
+                    expanded_launcher_ids: &expanded,
+                    interval_input: "5000",
+                    color_picker: &picker,
+                    color_hex_input: hex,
+                    color_section_bounds: Arc::clone(&bounds),
+                    config_path_str: "config.toml",
+                    status_banner: None,
+                }));
+            }
         }
     }
 }

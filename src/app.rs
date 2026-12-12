@@ -83,8 +83,12 @@ pub struct DashboardApp {
     interval_input: String,
     /// Appearance-tab picker state (which mode/field + current HSV). UI-only.
     color_picker: ColorPickerState,
-    /// Measured (top, bottom) window-space bounds of the color section, probed
-    /// from the layout each frame; shared with the probe canvas.
+    /// Text being typed into the picker's hex box, exactly as typed. `None`
+    /// while the box just shows the selected color's canonical hex. UI-only.
+    color_hex_input: Option<String>,
+    /// Measured (top, bottom) bounds of the color section in un-scrolled
+    /// layout space, probed from the layout each frame; shared with the probe
+    /// canvas.
     color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
     /// Latest Appearance-tab scroll info: (scroll offset, viewport top).
     color_scroll: Option<(f32, f32)>,
@@ -204,6 +208,7 @@ impl DashboardApp {
             launcher_anim_until: None,
             interval_input,
             color_picker,
+            color_hex_input: None,
             color_section_bounds: Arc::new(Mutex::new(None)),
             color_scroll: None,
             status_banner: tray_warning,
@@ -267,6 +272,7 @@ impl DashboardApp {
                 expanded_launcher_ids: &self.expanded_launcher_ids,
                 interval_input: &self.interval_input,
                 color_picker: &self.color_picker,
+                color_hex_input: self.color_hex_input.as_deref(),
                 color_section_bounds: Arc::clone(&self.color_section_bounds),
                 config_path_str: &self.config_path_str,
                 status_banner: self.status_banner.as_deref(),
@@ -597,6 +603,27 @@ impl DashboardApp {
                 Task::none()
             }
 
+            UiMessage::ColorHexTyped(raw) => {
+                self.color_hex_input = Some(raw.clone());
+                // Live-preview complete codes only: a `#RGB` shorthand is
+                // indistinguishable from the first half of a longer code, so
+                // it waits for Enter (`ColorHexSubmitted`).
+                if let Some(color) = theme::parse_full_hex_color(&raw) {
+                    self.apply_hex_color(color);
+                }
+                Task::none()
+            }
+
+            UiMessage::ColorHexSubmitted => {
+                let typed = self.color_hex_input.take();
+                if let Some(color) = typed.as_deref().and_then(theme::parse_hex_color) {
+                    self.apply_hex_color(color);
+                }
+                // Either way the box goes back to the canonical code of the
+                // color now in effect; an unparsable entry is simply dropped.
+                Task::none()
+            }
+
             UiMessage::ClearAppearanceField => {
                 self.clear_color_field();
                 Task::none()
@@ -805,6 +832,12 @@ impl DashboardApp {
                     // A drag can't outlive its window; make sure its tick stops too.
                     self.launcher_drag_active = false;
                     self.launcher_anim_until = None;
+                    // A reopened window builds its scrollable from scratch, at
+                    // the top of the page: forget where the picker was pinned
+                    // and anything half-typed into the hex box.
+                    self.color_picker.sticky_offset = 0.0;
+                    self.color_scroll = None;
+                    self.color_hex_input = None;
                     if self.pending_placement_save.take().is_some() {
                         self.save_window_placement_to_disk();
                     }
@@ -909,25 +942,37 @@ impl DashboardApp {
 
     /// Re-reads the picker's HSV from the effective color of the selected
     /// mode/field. Hue is preserved when the color carries none (gray/black).
+    /// The hex box follows suit: it shows that color's canonical code again.
     fn sync_color_picker(&mut self) {
         let cp = self.color_picker;
         let p = theme::resolve(cp.mode, &self.draft_config.theme);
-        let color = cp.field.read_effective(&p);
-        let (h, s, v) = theme::rgb_to_hsv(color);
-        self.color_picker.sat = s;
-        self.color_picker.val = v;
-        if s > 0.02 && v > 0.02 {
-            self.color_picker.hue = h;
-        }
+        self.color_picker.follow_color(cp.field.read_effective(&p));
+        self.color_hex_input = None;
     }
 
     /// Writes the picker's current HSV back into the draft config override for
-    /// the selected mode/field, as a `#RRGGBB` string.
+    /// the selected mode/field, as a `#RRGGBB` string. The picker owns the
+    /// color from here on, so any half-typed hex text is dropped.
     fn apply_color_picker(&mut self) {
         let cp = self.color_picker;
         let color = theme::hsv_to_rgb(cp.hue, cp.sat, cp.val);
-        let hex = theme::color_to_hex(color);
-        let overrides = match cp.mode {
+        self.set_color_override(theme::color_to_hex(color));
+        self.color_hex_input = None;
+    }
+
+    /// Applies a color typed into the hex box to the selected mode/field and
+    /// moves the picker's thumbs onto it. Alpha is ignored: the picker edits
+    /// opaque colors, and the next drag would drop it anyway.
+    fn apply_hex_color(&mut self, color: iced::Color) {
+        self.set_color_override(theme::color_to_hex(color));
+        self.color_picker.follow_color(color);
+    }
+
+    /// Stores `hex` as the draft config override for the picker's selected
+    /// mode/field.
+    fn set_color_override(&mut self, hex: String) {
+        let (mode, field) = (self.color_picker.mode, self.color_picker.field);
+        let overrides = match mode {
             ThemeMode::Dark => self
                 .draft_config
                 .theme
@@ -939,7 +984,7 @@ impl DashboardApp {
                 .light
                 .get_or_insert_with(Default::default),
         };
-        cp.field.set_on(overrides, Some(hex));
+        field.set_on(overrides, Some(hex));
     }
 
     /// Recomputes the sticky offset that pins the picker pane near the top of
@@ -1046,6 +1091,9 @@ impl DashboardApp {
                 self.interval_input = self.config.telemetry_interval_ms.to_string();
                 self.telemetry_caches.clear();
                 self.status_banner = Some(success_banner.to_string());
+                // The color overrides may have changed on disk: re-read the
+                // picker (and its hex box) from the reloaded draft.
+                self.sync_color_picker();
                 let frosted = frosted_glass_task(self.dashboard_id, &self.config);
                 if self.display_mode != new_mode {
                     self.display_mode = new_mode;

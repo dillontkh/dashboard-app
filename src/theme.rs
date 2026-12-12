@@ -121,10 +121,14 @@ pub fn app_theme(mode: ThemeMode, custom: &ThemeCustomization) -> Theme {
 }
 
 /// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`, `#RRGGBBAA`, or `RRGGBBAA` into an `iced::Color`.
+///
+/// Surrounding whitespace is ignored and letters may be either case. Every
+/// other character must be a hex digit — in particular no sign, which the
+/// number parser behind each channel would otherwise accept.
 pub fn parse_hex_color(hex: &str) -> Option<Color> {
     let trimmed = hex.trim();
     let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if !raw.is_ascii() {
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
 
@@ -150,6 +154,22 @@ pub fn parse_hex_color(hex: &str) -> Option<Color> {
             Some(Color::from_rgba8(r, g, b, f32::from(a) / 255.0))
         }
         _ => None,
+    }
+}
+
+/// Like [`parse_hex_color`], but only for a fully written-out color:
+/// `#RRGGBB` / `#RRGGBBAA`, with or without the `#`.
+///
+/// The abbreviated `#RGB` form is deliberately rejected: while a code is being
+/// typed, its first three digits are indistinguishable from that shorthand, and
+/// applying them would flash some unrelated color before the code is complete.
+pub fn parse_full_hex_color(hex: &str) -> Option<Color> {
+    let trimmed = hex.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if matches!(raw.len(), 6 | 8) {
+        parse_hex_color(hex)
+    } else {
+        None
     }
 }
 
@@ -590,6 +610,22 @@ pub fn device_menu_style(p: AppPalette) -> impl Fn(&Theme) -> overlay::menu::Sty
 }
 
 pub fn text_input_style(p: AppPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    text_input_style_with(p, false)
+}
+
+/// [`text_input_style`] for a field whose content is not acceptable as typed:
+/// same shape, but the text and the border read as an error in every state, so
+/// the red can never be mistaken for the accent-blue focus ring.
+pub fn text_input_invalid_style(
+    p: AppPalette,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    text_input_style_with(p, true)
+}
+
+fn text_input_style_with(
+    p: AppPalette,
+    invalid: bool,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_theme: &Theme, status: text_input::Status| {
         let (bg, border_color) = match status {
             text_input::Status::Active => (p.bg_card, p.border_subtle),
@@ -601,13 +637,21 @@ pub fn text_input_style(p: AppPalette) -> impl Fn(&Theme, text_input::Status) ->
         text_input::Style {
             background: Background::Color(bg),
             border: Border {
-                color: border_color,
+                color: if invalid {
+                    p.accent_danger
+                } else {
+                    border_color
+                },
                 width: 1.0,
                 radius: Radius::from(10.0),
             },
             icon: p.text_secondary,
             placeholder: p.text_muted,
-            value: p.text_primary,
+            value: if invalid {
+                p.accent_danger
+            } else {
+                p.text_primary
+            },
             selection: with_alpha(p.accent_blue, 0.25),
         }
     }
@@ -667,6 +711,54 @@ mod tests {
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("#GGGGGG"), None);
         assert_eq!(parse_hex_color("not-a-color"), None);
+        // A sign is not a hex digit, even though the number parser behind each
+        // channel would happily accept one.
+        assert_eq!(parse_hex_color("+B82F6"), None);
+        assert_eq!(parse_hex_color("#-12345"), None);
+        // Nor is whitespace inside the code (only around it).
+        assert_eq!(parse_hex_color("#FF 000"), None);
+    }
+
+    #[test]
+    fn parse_full_hex_color_accepts_only_complete_codes() {
+        let expected = parse_hex_color("#3B82F6");
+        assert_eq!(parse_full_hex_color("#3B82F6"), expected);
+        assert_eq!(parse_full_hex_color("3b82f6"), expected);
+        assert_eq!(parse_full_hex_color("  3B82F6  "), expected);
+
+        let with_alpha = parse_full_hex_color("#3B82F680").expect("8 digits are complete");
+        assert_eq!(Some(with_alpha), parse_hex_color("#3B82F680"));
+
+        // Half-typed (the `#RGB` shorthand included) or plain wrong: unapplied.
+        for rejected in [
+            "", "#", "3B8", "#3B8", "3B82F", "#3B82F", "3B82F68", "GGGGGG", "#3B82F6;", "+B82F6",
+        ] {
+            assert_eq!(parse_full_hex_color(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_text_input_style_reads_as_an_error_in_every_state() {
+        use text_input::Status;
+        let p = palette(ThemeMode::Dark);
+        for status in [
+            Status::Active,
+            Status::Hovered,
+            Status::Focused,
+            Status::Disabled,
+        ] {
+            let normal = text_input_style(p)(&Theme::Dark, status);
+            let invalid = text_input_invalid_style(p)(&Theme::Dark, status);
+            // Everything but the error ink is identical...
+            assert_eq!(normal.background, invalid.background);
+            assert_eq!(normal.border.width, invalid.border.width);
+            assert_eq!(normal.border.radius, invalid.border.radius);
+            // ...and the error ink is the danger color, never the focus blue.
+            assert_eq!(invalid.border.color, p.accent_danger);
+            assert_eq!(invalid.value, p.accent_danger);
+            assert_ne!(normal.border.color, invalid.border.color);
+            assert_ne!(normal.value, invalid.value);
+        }
     }
 
     fn accent_luma(c: Color) -> f32 {
