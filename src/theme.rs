@@ -8,10 +8,7 @@ use crate::config::ThemeMode;
 pub const APP_FONT: Font = Font::with_name("Montserrat");
 
 pub fn font_weight(weight: iced::font::Weight) -> Font {
-    Font {
-        weight,
-        ..APP_FONT
-    }
+    Font { weight, ..APP_FONT }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +24,10 @@ pub struct AppPalette {
     pub text_secondary: Color,
     pub text_muted: Color,
     pub accent_blue: Color,
+    /// Darker accent for hover states on primary controls.
+    pub accent_hover: Color,
+    /// Darkest accent for pressed states on primary controls.
+    pub accent_pressed: Color,
     pub accent_indigo: Color,
     pub accent_emerald: Color,
     pub accent_danger: Color,
@@ -34,36 +35,40 @@ pub struct AppPalette {
 
 pub const DARK_PALETTE: AppPalette = AppPalette {
     is_dark: true,
-    bg_canvas: Color::from_rgb(0.043, 0.055, 0.078),      // #0B0E14
-    bg_card: Color::from_rgb(0.078, 0.098, 0.137),        // #141923
-    bg_elevated: Color::from_rgb(0.110, 0.137, 0.192),    // #1C2331
-    bg_hover: Color::from_rgb(0.145, 0.180, 0.251),       // #252E40
-    border_subtle: Color::from_rgb(0.137, 0.169, 0.231),  // #232B3B
-    border_strong: Color::from_rgb(0.200, 0.243, 0.329),  // #333E54
-    text_primary: Color::from_rgb(0.953, 0.957, 0.965),   // #F3F4F6
+    bg_canvas: Color::from_rgb(0.043, 0.055, 0.078), // #0B0E14
+    bg_card: Color::from_rgb(0.078, 0.098, 0.137),   // #141923
+    bg_elevated: Color::from_rgb(0.110, 0.137, 0.192), // #1C2331
+    bg_hover: Color::from_rgb(0.145, 0.180, 0.251),  // #252E40
+    border_subtle: Color::from_rgb(0.137, 0.169, 0.231), // #232B3B
+    border_strong: Color::from_rgb(0.200, 0.243, 0.329), // #333E54
+    text_primary: Color::from_rgb(0.953, 0.957, 0.965), // #F3F4F6
     text_secondary: Color::from_rgb(0.612, 0.639, 0.686), // #9CA3AF
-    text_muted: Color::from_rgb(0.420, 0.447, 0.502),     // #6B7280
-    accent_blue: Color::from_rgb(0.231, 0.510, 0.965),    // #3B82F6
-    accent_indigo: Color::from_rgb(0.388, 0.400, 0.945),  // #6366F1
+    text_muted: Color::from_rgb(0.420, 0.447, 0.502), // #6B7280
+    accent_blue: Color::from_rgb(0.231, 0.510, 0.965), // #3B82F6
+    accent_hover: Color::from_rgb(0.145, 0.388, 0.922), // #2563EB
+    accent_pressed: Color::from_rgb(0.114, 0.306, 0.847), // #1D4ED8
+    accent_indigo: Color::from_rgb(0.388, 0.400, 0.945), // #6366F1
     accent_emerald: Color::from_rgb(0.063, 0.725, 0.506), // #10B981
-    accent_danger: Color::from_rgb(0.937, 0.267, 0.267),  // #EF4444
+    accent_danger: Color::from_rgb(0.937, 0.267, 0.267), // #EF4444
 };
 
 pub const LIGHT_PALETTE: AppPalette = AppPalette {
     is_dark: false,
-    bg_canvas: Color::from_rgb(0.953, 0.961, 0.973),      // #F3F5F8
-    bg_card: Color::WHITE,                                // #FFFFFF
-    bg_elevated: Color::from_rgb(0.949, 0.953, 0.965),    // #F2F3F6
-    bg_hover: Color::from_rgb(0.914, 0.922, 0.941), // #E9EBF0
-    border_subtle: Color::from_rgb(0.902, 0.910, 0.929),  // #E6E8ED
-    border_strong: Color::from_rgb(0.820, 0.835, 0.867),  // #D1D5DD
-    text_primary: Color::from_rgb(0.067, 0.094, 0.153),   // #111827
+    bg_canvas: Color::from_rgb(0.953, 0.961, 0.973), // #F3F5F8
+    bg_card: Color::WHITE,                           // #FFFFFF
+    bg_elevated: Color::from_rgb(0.949, 0.953, 0.965), // #F2F3F6
+    bg_hover: Color::from_rgb(0.914, 0.922, 0.941),  // #E9EBF0
+    border_subtle: Color::from_rgb(0.902, 0.910, 0.929), // #E6E8ED
+    border_strong: Color::from_rgb(0.820, 0.835, 0.867), // #D1D5DD
+    text_primary: Color::from_rgb(0.067, 0.094, 0.153), // #111827
     text_secondary: Color::from_rgb(0.294, 0.333, 0.388), // #4B5563
-    text_muted: Color::from_rgb(0.420, 0.447, 0.502),     // #6B7280
-    accent_blue: Color::from_rgb(0.145, 0.388, 0.922),    // #2563EB
-    accent_indigo: Color::from_rgb(0.310, 0.275, 0.898),  // #4F46E5
+    text_muted: Color::from_rgb(0.420, 0.447, 0.502), // #6B7280
+    accent_blue: Color::from_rgb(0.145, 0.388, 0.922), // #2563EB
+    accent_hover: Color::from_rgb(0.114, 0.306, 0.847), // #1D4ED8
+    accent_pressed: Color::from_rgb(0.118, 0.251, 0.686), // #1E40AF
+    accent_indigo: Color::from_rgb(0.310, 0.275, 0.898), // #4F46E5
     accent_emerald: Color::from_rgb(0.063, 0.725, 0.506), // #10B981
-    accent_danger: Color::from_rgb(0.937, 0.267, 0.267),  // #EF4444
+    accent_danger: Color::from_rgb(0.937, 0.267, 0.267), // #EF4444
 };
 
 pub fn palette(mode: ThemeMode) -> AppPalette {
@@ -75,7 +80,8 @@ pub fn palette(mode: ThemeMode) -> AppPalette {
 
 /// Palette variant used when frosted glass is enabled: the window is fully
 /// transparent (no blur) so the desktop wallpaper shows through sharply — gaps
-/// paint nothing at all, and widget cards are flat black at ~50% opacity.
+/// paint nothing at all, and widget cards are translucent (bg_card at 0.8,
+/// bg_hover at 0.62 alpha) so the wallpaper reads through them.
 /// Text/accent colors stay fully opaque for readability.
 pub fn palette_translucent(mode: ThemeMode) -> AppPalette {
     let p = palette(mode);
@@ -254,7 +260,9 @@ pub fn list_row_button_style(
     p: AppPalette,
     accent_hex: Option<&str>,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let accent = accent_hex.and_then(parse_hex_color).unwrap_or(p.accent_blue);
+    let accent = accent_hex
+        .and_then(parse_hex_color)
+        .unwrap_or(p.accent_blue);
 
     move |_theme: &Theme, status: button::Status| {
         let (bg, border_color) = match status {
@@ -280,7 +288,9 @@ pub fn list_row_button_style(
     }
 }
 
-pub fn danger_ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn danger_ghost_button_style(
+    p: AppPalette,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let bg = match status {
             button::Status::Hovered => with_alpha(p.accent_danger, 0.10),
@@ -304,8 +314,8 @@ pub fn primary_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) ->
     move |_theme: &Theme, status: button::Status| {
         let (bg, border_color) = match status {
             button::Status::Active => (p.accent_blue, p.accent_blue),
-            button::Status::Hovered => (Color::from_rgb(0.145, 0.388, 0.922), p.accent_blue),
-            button::Status::Pressed => (Color::from_rgb(0.114, 0.306, 0.847), p.accent_blue),
+            button::Status::Hovered => (p.accent_hover, p.accent_blue),
+            button::Status::Pressed => (p.accent_pressed, p.accent_blue),
             button::Status::Disabled => (p.bg_elevated, p.border_subtle),
         };
         let text_color = if matches!(status, button::Status::Disabled) {
@@ -331,8 +341,16 @@ pub fn ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> b
         let (bg, border_color, text_color) = match status {
             button::Status::Active => (p.bg_elevated, p.border_subtle, p.text_primary),
             button::Status::Hovered => (p.bg_hover, p.border_strong, p.text_primary),
-            button::Status::Pressed => (with_alpha(p.accent_blue, 0.14), p.accent_blue, p.text_primary),
-            button::Status::Disabled => (with_alpha(p.bg_elevated, 0.5), p.border_subtle, p.text_muted),
+            button::Status::Pressed => (
+                with_alpha(p.accent_blue, 0.14),
+                p.accent_blue,
+                p.text_primary,
+            ),
+            button::Status::Disabled => (
+                with_alpha(p.bg_elevated, 0.5),
+                p.border_subtle,
+                p.text_muted,
+            ),
         };
         button::Style {
             background: Some(Background::Color(bg)),
@@ -385,9 +403,7 @@ pub fn device_menu_style(p: AppPalette) -> impl Fn(&Theme) -> overlay::menu::Sty
     }
 }
 
-pub fn text_input_style(
-    p: AppPalette,
-) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+pub fn text_input_style(p: AppPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_theme: &Theme, status: text_input::Status| {
         let (bg, border_color) = match status {
             text_input::Status::Active => (p.bg_card, p.border_subtle),
@@ -415,7 +431,7 @@ pub fn toggler_style(p: AppPalette) -> impl Fn(&Theme, toggler::Status) -> toggl
     move |_theme: &Theme, status: toggler::Status| {
         let bg = match status {
             toggler::Status::Active { is_toggled: true } => p.accent_blue,
-            toggler::Status::Hovered { is_toggled: true } => Color::from_rgb(0.145, 0.388, 0.922),
+            toggler::Status::Hovered { is_toggled: true } => p.accent_hover,
             toggler::Status::Active { is_toggled: false } => p.border_strong,
             toggler::Status::Hovered { is_toggled: false } => p.text_muted,
             toggler::Status::Disabled => p.bg_elevated,

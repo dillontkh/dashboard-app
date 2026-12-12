@@ -11,16 +11,15 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE,
-    WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RPC_E_CHANGED_MODE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWM_SYSTEMBACKDROP_TYPE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMSBT_NONE,
+    DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTOPRIMARY,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+    GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
     ReleaseDC,
 };
 use windows::Win32::System::Com::{
@@ -35,13 +34,12 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{ITaskbarList, ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWLP_WNDPROC,
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
-    SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINEVENT_OUTOFCONTEXT, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SIZE,
-    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, MA_NOACTIVATE, MONITORINFOF_PRIMARY, SC_MINIMIZE, SIZE_MINIMIZED,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -136,7 +134,9 @@ unsafe extern "system" fn dashboard_wndproc(
             return LRESULT(MA_NOACTIVATE as isize);
         }
 
-        if msg == WM_SYSCOMMAND && (wparam.0 as u32 & 0xFFF0) == SC_MINIMIZE && !entry.allow_minimize
+        if msg == WM_SYSCOMMAND
+            && (wparam.0 as u32 & 0xFFF0) == SC_MINIMIZE
+            && !entry.allow_minimize
         {
             return LRESULT(0);
         }
@@ -167,6 +167,12 @@ unsafe extern "system" fn dashboard_wndproc(
         }
 
         if entry.orig_wndproc != 0 {
+            // SAFETY: `orig_wndproc` is the raw pointer returned by
+            // `SetWindowLongPtrW(GWLP_WNDPROC)` for this same window, so it is a
+            // valid window procedure with the standard Win32 calling convention.
+            // We transmute the stored `isize` back to `WNDPROC` solely to call
+            // it via `CallWindowProcW` with the identical (hwnd, msg, wparam,
+            // lparam) we received; it is never stored or called otherwise.
             let orig_proc: WNDPROC = unsafe { std::mem::transmute(entry.orig_wndproc) };
             return unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
         }
@@ -299,12 +305,8 @@ fn apply_extended_styles(hwnd: HWND, hide_from_taskbar: bool, no_activate: bool)
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let updated = compute_target_ex_style(ex_style, hide_from_taskbar, no_activate);
-        let refresh_taskbar = should_refresh_taskbar_state(
-            prev_taskbar_hidden,
-            hide_from_taskbar,
-            ex_style,
-            updated,
-        );
+        let refresh_taskbar =
+            should_refresh_taskbar_state(prev_taskbar_hidden, hide_from_taskbar, ex_style, updated);
 
         let was_visible = IsWindowVisible(hwnd).as_bool();
         if refresh_taskbar && was_visible {
@@ -362,7 +364,8 @@ fn set_taskbar_tab_visible(hwnd: HWND, visible: bool) -> windows::core::Result<(
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = hr.is_ok();
         let res = if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-            let taskbar = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+            let taskbar =
+                CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
             taskbar.HrInit()?;
             if visible {
                 if let Ok(taskbar2) = taskbar.cast::<ITaskbarList2>() {
@@ -466,7 +469,11 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
 
-        if GetMonitorInfoW(hmonitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+        if GetMonitorInfoW(
+            hmonitor,
+            &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+        )
+        .as_bool()
         {
             let is_secondary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) == 0;
             let name = utf16_slice_to_string(&info.szDevice);
@@ -487,7 +494,12 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
     ensure_foreground_hook_installed();
 
     // Sync subclass BEFORE applying z-order so WM_WINDOWPOSCHANGING sees the updated flag.
-    sync_subclass(hwnd, no_activate_enabled, allow_minimize, is_true_fullscreen);
+    sync_subclass(
+        hwnd,
+        no_activate_enabled,
+        allow_minimize,
+        is_true_fullscreen,
+    );
     apply_extended_styles(hwnd, is_borderless_or_full, no_activate_enabled);
     apply_z_order(hwnd, is_true_fullscreen);
 
@@ -625,21 +637,6 @@ pub fn primary_monitor_centered_position(width: f32, height: f32) -> Option<(f32
     }
 }
 
-#[allow(dead_code)]
-pub fn get_window_rect(raw_handle: RawWindowHandle) -> Option<(i32, i32, f32, f32)> {
-    let hwnd = hwnd_from_raw(raw_handle)?;
-    let mut rect = RECT::default();
-    unsafe {
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-            let width = (rect.right - rect.left).max(0) as f32;
-            let height = (rect.bottom - rect.top).max(0) as f32;
-            Some((rect.left, rect.top, width, height))
-        } else {
-            None
-        }
-    }
-}
-
 pub fn is_startup_enabled() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -686,17 +683,25 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
                 ));
             }
 
-            let set_status = RegSetValueExW(hkey, RUN_VALUE_NAME, Some(0), REG_SZ, Some(byte_slice));
+            let set_status =
+                RegSetValueExW(hkey, RUN_VALUE_NAME, Some(0), REG_SZ, Some(byte_slice));
             let _ = RegCloseKey(hkey);
 
             if set_status != ERROR_SUCCESS {
-                return Err(format!("Failed to write startup registry value: {set_status:?}"));
+                return Err(format!(
+                    "Failed to write startup registry value: {set_status:?}"
+                ));
             }
             Ok(())
         } else {
             let mut hkey = HKEY::default();
-            let open_status =
-                RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_SET_VALUE, &mut hkey);
+            let open_status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
             if open_status == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
@@ -710,7 +715,9 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
             if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
                 Ok(())
             } else {
-                Err(format!("Failed to remove startup registry value: {del_status:?}"))
+                Err(format!(
+                    "Failed to remove startup registry value: {del_status:?}"
+                ))
             }
         }
     }
@@ -755,7 +762,12 @@ mod tests {
         assert!(should_refresh_taskbar_state(Some(true), false, app, target));
 
         // Once Windowed is already synced (prev = Some(false)) and style matches, no churn.
-        assert!(!should_refresh_taskbar_state(Some(false), false, app, target));
+        assert!(!should_refresh_taskbar_state(
+            Some(false),
+            false,
+            app,
+            target
+        ));
     }
 
     struct TempHwnd(HWND);
@@ -802,7 +814,12 @@ mod tests {
             assert_eq!(ex & tool, 0);
         }
         assert_eq!(
-            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            hooks_map()
+                .lock()
+                .unwrap()
+                .get(&hwnd_key)
+                .unwrap()
+                .taskbar_hidden,
             Some(false)
         );
 
@@ -816,7 +833,12 @@ mod tests {
             assert_ne!(ex & no_act, 0);
         }
         assert_eq!(
-            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            hooks_map()
+                .lock()
+                .unwrap()
+                .get(&hwnd_key)
+                .unwrap()
+                .taskbar_hidden,
             Some(true)
         );
 
@@ -837,7 +859,12 @@ mod tests {
             assert_eq!(ex & no_act, 0);
         }
         assert_eq!(
-            hooks_map().lock().unwrap().get(&hwnd_key).unwrap().taskbar_hidden,
+            hooks_map()
+                .lock()
+                .unwrap()
+                .get(&hwnd_key)
+                .unwrap()
+                .taskbar_hidden,
             Some(false)
         );
 

@@ -70,7 +70,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'a> {
             return;
         }
 
-        let bar_count = ((w / 17.0).floor() as usize).clamp(14, VISUALIZER_BAND_COUNT);
+        // Minimum visible bars; must never exceed the band count or `clamp`
+        // below would panic.
+        const MIN_BARS: usize = 14;
+        const _: () = assert!(MIN_BARS <= VISUALIZER_BAND_COUNT);
+        let bar_count = ((w / 17.0).floor() as usize).clamp(MIN_BARS, VISUALIZER_BAND_COUNT);
         let gap = ((w / (bar_count as f32)) * 0.34).clamp(3.0, 8.0);
         let total_gaps = gap * ((bar_count.saturating_sub(1)) as f32);
         let bar_w = ((w - total_gaps) / (bar_count as f32)).max(3.0);

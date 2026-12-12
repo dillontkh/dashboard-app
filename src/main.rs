@@ -17,14 +17,18 @@ const MONTSERRAT_BOLD: &[u8] = include_bytes!("../assets/fonts/Montserrat-Bold.t
 fn main() -> iced::Result {
     let (cfg, config_path) = config::load_or_create_config();
 
-    iced::daemon(DashboardApp::title, DashboardApp::update, DashboardApp::view)
-        .font(MONTSERRAT_REGULAR)
-        .font(MONTSERRAT_MEDIUM)
-        .font(MONTSERRAT_SEMIBOLD)
-        .font(MONTSERRAT_BOLD)
-        .default_font(theme::APP_FONT)
-        .subscription(DashboardApp::subscription)
-        .theme(DashboardApp::theme)
-        .style(DashboardApp::program_appearance)
-        .run_with(move || DashboardApp::new(cfg, config_path))
+    iced::daemon(
+        DashboardApp::title,
+        DashboardApp::update,
+        DashboardApp::view,
+    )
+    .font(MONTSERRAT_REGULAR)
+    .font(MONTSERRAT_MEDIUM)
+    .font(MONTSERRAT_SEMIBOLD)
+    .font(MONTSERRAT_BOLD)
+    .default_font(theme::APP_FONT)
+    .subscription(DashboardApp::subscription)
+    .theme(DashboardApp::theme)
+    .style(DashboardApp::program_appearance)
+    .run_with(move || DashboardApp::new(cfg, config_path))
 }

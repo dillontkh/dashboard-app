@@ -161,12 +161,7 @@ impl DashboardLayout {
 
         for kind in WidgetKind::ALL {
             if !seen.contains(&kind) {
-                let next_col = self
-                    .widgets
-                    .iter()
-                    .map(|w| w.column + 1)
-                    .max()
-                    .unwrap_or(0);
+                let next_col = self.widgets.iter().map(|w| w.column + 1).max().unwrap_or(0);
                 self.widgets.push(WidgetSlot {
                     kind,
                     column: next_col,
@@ -371,8 +366,8 @@ impl DashboardLayout {
             return;
         }
 
-        let new_top =
-            (self.widgets[i_top].height_weight + delta_weight).clamp(min_weight, pair_total - min_weight);
+        let new_top = (self.widgets[i_top].height_weight + delta_weight)
+            .clamp(min_weight, pair_total - min_weight);
         let new_bot = pair_total - new_top;
         self.widgets[i_top].height_weight = new_top;
         self.widgets[i_bot].height_weight = new_bot;
@@ -726,9 +721,27 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf) {
                 return (cfg, path);
             }
         }
+
+        // The file exists but is unreadable or fails to parse. Never write over
+        // user data (launchers, layout, window placement): preserve the original
+        // as a .bak, then fall back to defaults. Without this, a single typo in
+        // config.toml would silently wipe the user's config on startup.
+        let backup = path.with_extension("toml.bak");
+        match fs::rename(&path, &backup) {
+            Ok(()) => eprintln!(
+                "config.toml is unreadable; backed up to {} and starting with defaults",
+                backup.display()
+            ),
+            Err(err) => eprintln!(
+                "config.toml is unreadable and could not be backed up ({err}); \
+                 starting with defaults WITHOUT overwriting it"
+            ),
+        }
     }
     let cfg = AppConfig::default();
-    let _ = save_config(&cfg, &path);
+    if !path.exists() {
+        let _ = save_config(&cfg, &path);
+    }
     (cfg, path)
 }
 

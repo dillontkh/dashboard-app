@@ -3,7 +3,7 @@ use std::fmt;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, Space, text, text_input, toggler,
+    Space, button, column, container, pick_list, row, scrollable, text, text_input, toggler,
 };
 use iced::{Background, Color, Element, Length, Theme};
 
@@ -64,15 +64,11 @@ fn nav_item<'a>(
 ) -> Element<'a, UiMessage> {
     let is_active = tab == active;
     let btn = button(
-        container(
-            text(label)
-                .size(15)
-                .font(theme::font_weight(if is_active {
-                    iced::font::Weight::Bold
-                } else {
-                    iced::font::Weight::Medium
-                })),
-        )
+        container(text(label).size(15).font(theme::font_weight(if is_active {
+            iced::font::Weight::Bold
+        } else {
+            iced::font::Weight::Medium
+        })))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Left)
@@ -98,15 +94,11 @@ fn mode_button<'a>(
 ) -> Element<'a, UiMessage> {
     let active = mode == current;
     let btn = button(
-        container(
-            text(label)
-                .size(13)
-                .font(theme::font_weight(if active {
-                    iced::font::Weight::Bold
-                } else {
-                    iced::font::Weight::Medium
-                })),
-        )
+        container(text(label).size(13).font(theme::font_weight(if active {
+            iced::font::Weight::Bold
+        } else {
+            iced::font::Weight::Medium
+        })))
         .width(Length::Fill)
         .align_x(Horizontal::Center),
     )
@@ -128,15 +120,11 @@ fn segment_button<'a>(
     palette: AppPalette,
 ) -> Element<'a, UiMessage> {
     let btn = button(
-        container(
-            text(label)
-                .size(14)
-                .font(theme::font_weight(if active {
-                    iced::font::Weight::Bold
-                } else {
-                    iced::font::Weight::Medium
-                })),
-        )
+        container(text(label).size(14).font(theme::font_weight(if active {
+            iced::font::Weight::Bold
+        } else {
+            iced::font::Weight::Medium
+        })))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Center)
@@ -236,9 +224,15 @@ fn launcher_summary(item: &LauncherItem) -> String {
             .next()
             .unwrap_or(first_token),
         // Keep just the file name of the executable / first word of the command.
-        _ => first_token.rsplit(['\\', '/']).next().unwrap_or(first_token),
+        _ => first_token
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(first_token),
     };
-    format!("{kind} \u{2022} {}", truncate_chars(short, SHORT_TARGET_CHARS))
+    format!(
+        "{kind} \u{2022} {}",
+        truncate_chars(short, SHORT_TARGET_CHARS)
+    )
 }
 
 fn launcher_display_label(item: &LauncherItem) -> &str {
@@ -769,7 +763,12 @@ pub fn view<'a>(
             Space::with_height(14),
             nav_item("General", SettingsTab::General, active_tab, palette),
             nav_item("Layout", SettingsTab::Layout, active_tab, palette),
-            nav_item("App Launcher", SettingsTab::AppLauncher, active_tab, palette),
+            nav_item(
+                "App Launcher",
+                SettingsTab::AppLauncher,
+                active_tab,
+                palette
+            ),
             Space::with_height(Length::Fill),
             hairline(palette),
             Space::with_height(6),
@@ -811,14 +810,27 @@ pub fn view<'a>(
         SettingsTab::AppLauncher => view_launchers_tab(draft, expanded_launcher_ids, palette),
     };
 
-    let status_text = if let Some(banner) = status_banner {
-        banner
+    // The interval input is adopted into the draft only while it parses to a
+    // valid value, so gate Save on it: otherwise the user could see "120" in
+    // the field while Save persists the stale draft value (or an out-of-range
+    // one looks silently accepted).
+    let interval_valid = interval_input
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|v| (250..=60_000).contains(&v));
+
+    let status_text = if !interval_valid {
+        String::from("Polling interval must be 250–60000 ms")
+    } else if let Some(banner) = status_banner {
+        banner.to_string()
     } else if has_unsaved {
-        "Unsaved changes"
+        String::from("Unsaved changes")
     } else {
-        ""
+        String::new()
     };
-    let status_color = if has_unsaved && status_banner.is_none() {
+    let status_color = if !interval_valid {
+        palette.accent_danger
+    } else if has_unsaved && status_banner.is_none() {
         palette.accent_blue
     } else {
         palette.accent_emerald
@@ -886,7 +898,7 @@ pub fn view<'a>(
         .padding([0, 20])
         .height(Length::Fixed(38.0))
         .style(theme::primary_button_style(palette))
-        .on_press(UiMessage::SaveSettings),
+        .on_press_maybe(interval_valid.then_some(UiMessage::SaveSettings)),
     );
 
     let content_pane = container(

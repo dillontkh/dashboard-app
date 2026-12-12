@@ -1,6 +1,6 @@
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
-use iced::widget::{button, column, container, responsive, row, scrollable, Space, text};
+use iced::widget::{Space, button, column, container, responsive, row, scrollable, text};
 use iced::{Background, Border, Element, Length};
 
 use crate::config::{AppConfig, LauncherItem};
@@ -69,7 +69,10 @@ fn launcher_list_item<'a>(
     .padding([0, (14.0 * scale).round() as u16])
     .width(Length::Fill)
     .height(Length::Fixed(row_h))
-    .style(theme::list_row_button_style(palette, item.accent.as_deref()))
+    .style(theme::list_row_button_style(
+        palette,
+        item.accent.as_deref(),
+    ))
     .on_press(UiMessage::LaunchItem(item.id.clone()))
     .into()
 }
@@ -128,7 +131,10 @@ pub fn view<'a>(config: &'a AppConfig, palette: AppPalette) -> Element<'a, UiMes
                 .into()
         };
 
-        let mut body = column![].spacing((12.0 * scale).round()).width(Length::Fill).height(Length::Fill);
+        let mut body = column![]
+            .spacing((12.0 * scale).round())
+            .width(Length::Fill)
+            .height(Length::Fill);
         if show_header {
             body = body.push(
                 container(

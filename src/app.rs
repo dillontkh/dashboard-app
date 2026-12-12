@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Timelike};
-use iced::futures::SinkExt;
 use iced::daemon::Appearance;
+use iced::futures::SinkExt;
 use iced::{Point, Size, Subscription, Task, Theme, window};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
@@ -145,8 +145,7 @@ impl DashboardApp {
             config.window.height.max(280.0),
         );
 
-        let (dashboard_id, open_dashboard_task) =
-            window::open(dashboard_window_settings(&config));
+        let (dashboard_id, open_dashboard_task) = window::open(dashboard_window_settings(&config));
 
         let (tray, tray_warning) = match TrayManager::new() {
             Ok(manager) => {
@@ -291,16 +290,17 @@ impl DashboardApp {
 
         if self.pending_placement_save.is_some() {
             subs.push(
-                iced::time::every(Duration::from_millis(250))
-                    .map(|_| Message::FlushPlacementSave),
+                iced::time::every(Duration::from_millis(250)).map(|_| Message::FlushPlacementSave),
             );
         }
 
-        if self.launcher_drag_active || self.launcher_anim_until.is_some_and(|until| Instant::now() < until)
+        if self.launcher_drag_active
+            || self
+                .launcher_anim_until
+                .is_some_and(|until| Instant::now() < until)
         {
             subs.push(
-                iced::time::every(Duration::from_millis(16))
-                    .map(|_| Message::LauncherDragTick),
+                iced::time::every(Duration::from_millis(16)).map(|_| Message::LauncherDragTick),
             );
         }
 
@@ -344,7 +344,9 @@ impl DashboardApp {
             Message::LauncherDragTick => {
                 // Only purpose is a redraw; stop once the drop glide has had time to land.
                 if !self.launcher_drag_active
-                    && self.launcher_anim_until.is_some_and(|until| Instant::now() >= until)
+                    && self
+                        .launcher_anim_until
+                        .is_some_and(|until| Instant::now() >= until)
                 {
                     self.launcher_anim_until = None;
                 }
@@ -433,19 +435,17 @@ impl DashboardApp {
                 Task::none()
             }
 
-            UiMessage::SelectPlaybackDevice(id) => {
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            win::audio::set_default_audio_device(&id)?;
-                            Ok(win::audio::get_audio_state())
-                        })
-                        .await
-                        .map_err(|e| format!("Audio switch task failed: {e}"))?
-                    },
-                    Message::AudioDeviceSwitched,
-                )
-            }
+            UiMessage::SelectPlaybackDevice(id) => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        win::audio::set_default_audio_device(&id)?;
+                        Ok(win::audio::get_audio_state())
+                    })
+                    .await
+                    .map_err(|e| format!("Audio switch task failed: {e}"))?
+                },
+                Message::AudioDeviceSwitched,
+            ),
 
             UiMessage::LaunchItem(id) => {
                 let Some(item) = find_launcher_by_id(&self.draft_config.launchers, &id).cloned()
@@ -949,7 +949,8 @@ impl DashboardApp {
                 .map(str::to_string);
         }
 
-        let startup_res = win::window_ctrl::set_startup_enabled(self.draft_config.launch_at_startup);
+        let startup_res =
+            win::window_ctrl::set_startup_enabled(self.draft_config.launch_at_startup);
         let save_res = save_config(&self.draft_config, &self.config_path);
 
         match (startup_res, save_res) {
@@ -976,14 +977,19 @@ impl DashboardApp {
     }
 }
 
+/// True when the draft holds edits that `Save Changes` would persist.
+///
+/// Compares whole structs (with window placement masked out, since placement is
+/// saved continuously and is never part of settings dirty-tracking) so any new
+/// field added to `AppConfig` is covered automatically — there is no per-field
+/// list to keep in sync.
 pub fn has_unsaved_settings(saved: &AppConfig, draft: &AppConfig, interval_input: &str) -> bool {
-    saved.theme_mode != draft.theme_mode
-        || saved.clock_format != draft.clock_format
-        || saved.launch_at_startup != draft.launch_at_startup
-        || saved.telemetry_interval_ms != draft.telemetry_interval_ms
-        || saved.layout != draft.layout
-        || saved.launchers != draft.launchers
-        || interval_input.trim() != saved.telemetry_interval_ms.to_string()
+    // save_settings() overwrites the draft's placement with the saved one before
+    // persisting, so placement differences can never become unsaved changes.
+    let mut effective = draft.clone();
+    effective.window = saved.window.clone();
+    effective.settings_window = saved.settings_window.clone();
+    effective != *saved || interval_input.trim() != saved.telemetry_interval_ms.to_string()
 }
 
 fn sync_window_task(id: window::Id, mode: DisplayMode) -> Task<Message> {
@@ -1009,10 +1015,7 @@ fn maintain_display_task(id: window::Id, mode: DisplayMode) -> Task<Message> {
     .discard()
 }
 
-pub fn find_launcher_by_id<'a>(
-    launchers: &'a [LauncherItem],
-    id: &str,
-) -> Option<&'a LauncherItem> {
+fn find_launcher_by_id<'a>(launchers: &'a [LauncherItem], id: &str) -> Option<&'a LauncherItem> {
     launchers.iter().find(|item| item.id == id)
 }
 
@@ -1027,13 +1030,13 @@ fn next_launcher_id(launchers: &[LauncherItem]) -> String {
     }
 }
 
-pub fn should_ignore_watcher_event(last_self_save: Option<Instant>, now: Instant) -> bool {
+fn should_ignore_watcher_event(last_self_save: Option<Instant>, now: Instant) -> bool {
     last_self_save
         .map(|saved| now.saturating_duration_since(saved) < SELF_SAVE_IGNORE_WINDOW)
         .unwrap_or(false)
 }
 
-pub fn apply_reload_from_disk(
+fn apply_reload_from_disk(
     config: &mut AppConfig,
     draft_config: &mut AppConfig,
     config_path: &Path,
@@ -1057,7 +1060,7 @@ fn telemetry_display_changed(prev: &TelemetrySnapshot, next: &TelemetrySnapshot)
 }
 
 // Kept for the unit test below; the live stream is now event-driven.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn audio_state_changed(prev: &AudioState, next: &AudioState) -> bool {
     prev.is_muted != next.is_muted
         || (prev.master_volume - next.master_volume).abs() >= 0.005
@@ -1164,7 +1167,11 @@ fn visualizer_stream(
             });
 
         while let Some(snapshot) = rx.recv().await {
-            if output.send(Message::VisualizerSampled(snapshot)).await.is_err() {
+            if output
+                .send(Message::VisualizerSampled(snapshot))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -1223,9 +1230,10 @@ fn config_watcher_stream(config_path: PathBuf) -> impl iced::futures::Stream<Ite
                     if !is_relevant {
                         return;
                     }
-                    let matches_target = event.paths.iter().any(|p| {
-                        p == &watched_file || p.file_name() == target_name.as_deref()
-                    });
+                    let matches_target = event
+                        .paths
+                        .iter()
+                        .any(|p| p == &watched_file || p.file_name() == target_name.as_deref());
                     if matches_target {
                         let _ = tx.send(());
                     }
@@ -1238,7 +1246,10 @@ fn config_watcher_stream(config_path: PathBuf) -> impl iced::futures::Stream<Ite
                 }
             };
 
-        if watcher.watch(&watch_dir, RecursiveMode::NonRecursive).is_err() {
+        if watcher
+            .watch(&watch_dir, RecursiveMode::NonRecursive)
+            .is_err()
+        {
             std::future::pending::<()>().await;
             return;
         }
@@ -1316,6 +1327,18 @@ mod tests {
 
         draft.clock_format = ClockFormat::H24;
         assert!(has_unsaved_settings(&saved, &draft, "2500"));
+
+        // frosted_glass is draft-editable (SetFrostedGlass) and must count as
+        // unsaved; the whole-struct comparison covers it without a field list.
+        let mut draft = saved.clone();
+        draft.frosted_glass = !saved.frosted_glass;
+        assert!(has_unsaved_settings(&saved, &draft, "5000"));
+
+        // Window placement is saved continuously and never counts as unsaved.
+        let mut draft = saved.clone();
+        draft.window.x = Some(9999);
+        draft.window.width = 1234.0;
+        assert!(!has_unsaved_settings(&saved, &draft, "5000"));
     }
 
     #[test]

@@ -1,11 +1,11 @@
-use std::f32::consts::PI;
-
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::mouse;
 use iced::touch;
-use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, LineCap, Path, Stroke, event::Status};
-use iced::{Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme};
+use iced::widget::canvas::{
+    self, Canvas, Event, Frame, Geometry, LineCap, Path, Stroke, event::Status,
+};
+use iced::{Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme};
 
 use crate::config::{DashboardLayout, DropTarget, WidgetKind};
 use crate::theme::{self, AppPalette};
@@ -39,7 +39,10 @@ struct LayoutReplicaProgram<'a> {
     palette: AppPalette,
 }
 
-fn compute_geometry(layout: &DashboardLayout, bounds: Size) -> (Vec<ColBounds>, Vec<CardRect>, Rectangle) {
+fn compute_geometry(
+    layout: &DashboardLayout,
+    bounds: Size,
+) -> (Vec<ColBounds>, Vec<CardRect>, Rectangle) {
     let pad = 14.0;
     let gap = 8.0;
     let inner_w = (bounds.width - pad * 2.0).max(40.0);
@@ -215,7 +218,10 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
         WidgetKind::Telemetry => {
             let rad = (r.width.min(r.height) * 0.14).clamp(8.0, 16.0);
             let offset = rad * 1.45;
-            for (dx, color) in [(-offset, palette.accent_blue), (offset, palette.accent_indigo)] {
+            for (dx, color) in [
+                (-offset, palette.accent_blue),
+                (offset, palette.accent_indigo),
+            ] {
                 let arc = Path::new(|b| {
                     b.arc(canvas::path::Arc {
                         center: Point::new(cx + dx, cy - 8.0),
@@ -232,7 +238,6 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
                         .with_line_cap(LineCap::Round),
                 );
             }
-            let _ = PI;
             frame.fill_text(canvas::Text {
                 content: "CPU & GPU".to_string(),
                 position: Point::new(cx, cy + rad + 8.0),
@@ -360,14 +365,11 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
                         state.active_finger = Some(id);
                         state.dragging = Some(card.kind);
                         state.drag_pos = local;
-                        state.hover_target =
-                            hit_test_drop(local, &col_bounds, &cards, frame_rect);
+                        state.hover_target = hit_test_drop(local, &col_bounds, &cards, frame_rect);
                         return (Status::Captured, None);
                     }
                 }
-                touch::Event::FingerMoved { id, position }
-                    if state.active_finger == Some(id) =>
-                {
+                touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
                     let local = Point::new(position.x - bounds.x, position.y - bounds.y);
                     state.drag_pos = local;
                     state.hover_target = hit_test_drop(local, &col_bounds, &cards, frame_rect);
@@ -426,11 +428,8 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
         let local_cursor = cursor.position_in(bounds);
 
         // Outer monitor bezel representing the Xeneon Edge 32:9 canvas
-        let bezel = Path::rounded_rectangle(
-            frame_rect.position(),
-            frame_rect.size(),
-            Radius::from(14.0),
-        );
+        let bezel =
+            Path::rounded_rectangle(frame_rect.position(), frame_rect.size(), Radius::from(14.0));
         frame.fill(&bezel, self.palette.bg_canvas);
         frame.stroke(
             &bezel,
@@ -444,11 +443,8 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
             let is_hovered = state.dragging.is_none()
                 && local_cursor.map(|p| card.rect.contains(p)).unwrap_or(false);
 
-            let card_path = Path::rounded_rectangle(
-                card.rect.position(),
-                card.rect.size(),
-                Radius::from(10.0),
-            );
+            let card_path =
+                Path::rounded_rectangle(card.rect.position(), card.rect.size(), Radius::from(10.0));
 
             let bg = if is_dragged {
                 theme::with_alpha(self.palette.bg_card, 0.35)
@@ -479,14 +475,18 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
             match target {
                 DropTarget::NewColumn(insert_col) => {
                     let line_x = if insert_col == 0 {
-                        col_bounds.first().map(|c| c.x - 5.0).unwrap_or(frame_rect.x + 12.0)
+                        col_bounds
+                            .first()
+                            .map(|c| c.x - 5.0)
+                            .unwrap_or(frame_rect.x + 12.0)
                     } else if insert_col >= col_bounds.len() {
                         col_bounds
                             .last()
                             .map(|c| c.x + c.width + 5.0)
                             .unwrap_or(frame_rect.x + frame_rect.width - 12.0)
                     } else {
-                        let left_end = col_bounds[insert_col - 1].x + col_bounds[insert_col - 1].width;
+                        let left_end =
+                            col_bounds[insert_col - 1].x + col_bounds[insert_col - 1].width;
                         let right_start = col_bounds[insert_col].x;
                         (left_end + right_start) * 0.5
                     };
@@ -509,9 +509,13 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
                         } else if order == 0 {
                             col_cards[0].rect.y - 4.0
                         } else if order >= col_cards.len() {
-                            col_cards.last().map(|c| c.rect.y + c.rect.height + 2.0).unwrap_or(frame_rect.y + 14.0)
+                            col_cards
+                                .last()
+                                .map(|c| c.rect.y + c.rect.height + 2.0)
+                                .unwrap_or(frame_rect.y + 14.0)
                         } else {
-                            let prev_end = col_cards[order - 1].rect.y + col_cards[order - 1].rect.height;
+                            let prev_end =
+                                col_cards[order - 1].rect.y + col_cards[order - 1].rect.height;
                             let next_start = col_cards[order].rect.y;
                             (prev_end + next_start) * 0.5 - 2.0
                         };
@@ -552,7 +556,6 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
             });
         }
 
-        let _ = Color::TRANSPARENT;
         vec![frame.into_geometry()]
     }
 }

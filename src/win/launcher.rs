@@ -14,7 +14,10 @@ pub fn validate_launcher_item(item: &LauncherItem) -> Result<(), String> {
         return Err(format!("Launcher '{}' has an empty target", item.label));
     }
     if target.contains('\0') {
-        return Err(format!("Launcher '{}' target contains NUL byte", item.label));
+        return Err(format!(
+            "Launcher '{}' target contains NUL byte",
+            item.label
+        ));
     }
     if let Some(args) = &item.args {
         if args.contains('\0') {
@@ -63,8 +66,7 @@ fn shell_execute_open(target: &str, args: Option<&str>) -> Result<(), String> {
     if (instance.0 as isize) <= 32 {
         Err(format!(
             "ShellExecuteW failed for '{}' (code {})",
-            target,
-            instance.0 as isize
+            target, instance.0 as isize
         ))
     } else {
         Ok(())
@@ -119,28 +121,16 @@ mod tests {
     fn validates_app_url_and_command() {
         assert!(validate_launcher_item(&make_item(LauncherKind::App, "wt.exe", None)).is_ok());
         assert!(
-            validate_launcher_item(&make_item(
-                LauncherKind::Url,
-                "https://example.com",
-                None
-            ))
-            .is_ok()
+            validate_launcher_item(&make_item(LauncherKind::Url, "https://example.com", None))
+                .is_ok()
         );
         assert!(
-            validate_launcher_item(&make_item(
-                LauncherKind::Url,
-                "ms-settings:display",
-                None
-            ))
-            .is_ok()
+            validate_launcher_item(&make_item(LauncherKind::Url, "ms-settings:display", None))
+                .is_ok()
         );
         assert!(
-            validate_launcher_item(&make_item(
-                LauncherKind::Command,
-                "echo",
-                Some("hello")
-            ))
-            .is_ok()
+            validate_launcher_item(&make_item(LauncherKind::Command, "echo", Some("hello")))
+                .is_ok()
         );
     }
 
@@ -151,12 +141,8 @@ mod tests {
             validate_launcher_item(&make_item(LauncherKind::Url, "ftp://bad.host", None)).is_err()
         );
         assert!(
-            validate_launcher_item(&make_item(
-                LauncherKind::Url,
-                "https://bad host.com",
-                None
-            ))
-            .is_err()
+            validate_launcher_item(&make_item(LauncherKind::Url, "https://bad host.com", None))
+                .is_err()
         );
         assert!(
             validate_launcher_item(&make_item(LauncherKind::Command, "echo\0bad", None)).is_err()

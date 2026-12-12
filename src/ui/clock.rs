@@ -1,6 +1,6 @@
 use chrono::{DateTime, Datelike, Local, Timelike};
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{column, container, responsive, row, Space, text};
+use iced::widget::{Space, column, container, responsive, row, text};
 use iced::{Element, Length};
 
 use crate::config::ClockFormat;

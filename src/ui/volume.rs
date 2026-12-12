@@ -6,8 +6,11 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::border::{Border, Radius};
 use iced::mouse;
 use iced::touch;
-use iced::widget::{button, column, container, responsive, row, Space, text};
-use iced::{Background, Color, Element, Event, Length, Point, Rectangle, Renderer, Shadow, Size, Theme, Vector};
+use iced::widget::{Space, button, column, container, responsive, row, text};
+use iced::{
+    Background, Color, Element, Event, Length, Point, Rectangle, Renderer, Shadow, Size, Theme,
+    Vector,
+};
 
 use crate::theme::{self, AppPalette};
 use crate::types::{AudioDevice, AudioState};
@@ -165,9 +168,7 @@ impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
                         return iced::event::Status::Captured;
                     }
                 }
-                touch::Event::FingerMoved { id, position }
-                    if state.active_finger == Some(id) =>
-                {
+                touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
                     let val = self.value_from_pos(bounds, position);
                     if let Some(msg) = Self::maybe_emit(state, val) {
                         shell.publish(msg);
@@ -249,7 +250,10 @@ impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
         if fill_w > 1.0 {
             renderer.fill_quad(
                 Quad {
-                    bounds: Rectangle::new(Point::new(track_x, track_y), Size::new(fill_w, track_h)),
+                    bounds: Rectangle::new(
+                        Point::new(track_x, track_y),
+                        Size::new(fill_w, track_h),
+                    ),
                     border: Border {
                         radius: Radius::from(track_h * 0.5),
                         ..Border::default()

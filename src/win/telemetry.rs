@@ -223,10 +223,22 @@ mod tests {
     #[test]
     fn sums_same_luid_and_engine_type_and_takes_max() {
         let samples = [
-            ("pid_100_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D", 22.5),
-            ("pid_200_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D", 35.5),
-            ("pid_100_luid_0x00000000_0x00012345_phys_0_eng_1_engtype_Copy", 12.0),
-            ("pid_300_luid_0x00000000_0x00012345_phys_0_eng_2_engtype_VideoDecode", 40.0),
+            (
+                "pid_100_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D",
+                22.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D",
+                35.5,
+            ),
+            (
+                "pid_100_luid_0x00000000_0x00012345_phys_0_eng_1_engtype_Copy",
+                12.0,
+            ),
+            (
+                "pid_300_luid_0x00000000_0x00012345_phys_0_eng_2_engtype_VideoDecode",
+                40.0,
+            ),
         ];
         assert!((aggregate_gpu_engine_samples(&samples) - 58.0).abs() < 1e-4);
     }

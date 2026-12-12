@@ -5,16 +5,18 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows_core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, implement, interface};
+use windows_core::{
+    GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, implement, interface,
+};
 
 // Undocumented Windows Core Audio policy configuration COM interface used to switch default audio endpoints.
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -47,16 +49,8 @@ unsafe trait IPolicyConfig: IUnknown {
         min_period: *mut i64,
     ) -> HRESULT;
     unsafe fn set_processing_period(&self, device_name: PCWSTR, period: *mut i64) -> HRESULT;
-    unsafe fn get_share_mode(
-        &self,
-        device_name: PCWSTR,
-        mode: *mut core::ffi::c_void,
-    ) -> HRESULT;
-    unsafe fn set_share_mode(
-        &self,
-        device_name: PCWSTR,
-        mode: *mut core::ffi::c_void,
-    ) -> HRESULT;
+    unsafe fn get_share_mode(&self, device_name: PCWSTR, mode: *mut core::ffi::c_void) -> HRESULT;
+    unsafe fn set_share_mode(&self, device_name: PCWSTR, mode: *mut core::ffi::c_void) -> HRESULT;
     unsafe fn get_property_value(
         &self,
         device_name: PCWSTR,
@@ -84,7 +78,9 @@ impl ComGuard {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_ok() {
-                Ok(Self { should_uninit: true })
+                Ok(Self {
+                    should_uninit: true,
+                })
             } else if hr == RPC_E_CHANGED_MODE {
                 Ok(Self {
                     should_uninit: false,
@@ -110,6 +106,10 @@ fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
     if pwstr.is_null() {
         return String::new();
     }
+    // SAFETY: `pwstr` comes from `IMMDevice::GetId`, which returns a
+    // NUL-terminated UTF-16 string the caller must release with CoTaskMemFree.
+    // We read it with `PWSTR::to_string` (valid UTF-16 by the COM contract),
+    // then free it exactly once before returning.
     unsafe {
         let s = pwstr.to_string().unwrap_or_default();
         CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
@@ -149,7 +149,9 @@ fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
     }
 }
 
-fn default_endpoint_volume(enumerator: &IMMDeviceEnumerator) -> Result<IAudioEndpointVolume, String> {
+fn default_endpoint_volume(
+    enumerator: &IMMDeviceEnumerator,
+) -> Result<IAudioEndpointVolume, String> {
     unsafe {
         let endpoint = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -172,7 +174,8 @@ fn enumerate_devices(
             .and_then(|dev| get_device_id(&dev))
     };
 
-    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }) else {
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) })
+    else {
         return Vec::new();
     };
 
@@ -209,7 +212,10 @@ pub fn get_audio_state() -> AudioState {
 
     let (master_volume, is_muted) = match default_endpoint_volume(&enumerator) {
         Ok(vol) => unsafe {
-            let level = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5).clamp(0.0, 1.0);
+            let level = vol
+                .GetMasterVolumeLevelScalar()
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
             let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             (level, muted)
         },
@@ -227,33 +233,6 @@ pub fn get_audio_state() -> AudioState {
     }
 }
 
-#[allow(dead_code)]
-pub fn set_master_volume(level: f32) -> Result<(), String> {
-    let _com = ComGuard::new()?;
-    let enumerator = create_enumerator()?;
-    let endpoint_vol = default_endpoint_volume(&enumerator)?;
-    let clamped = level.clamp(0.0, 1.0);
-
-    unsafe {
-        endpoint_vol
-            .SetMasterVolumeLevelScalar(clamped, std::ptr::null())
-            .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))
-    }
-}
-
-#[allow(dead_code)]
-pub fn set_mute(muted: bool) -> Result<(), String> {
-    let _com = ComGuard::new()?;
-    let enumerator = create_enumerator()?;
-    let endpoint_vol = default_endpoint_volume(&enumerator)?;
-
-    unsafe {
-        endpoint_vol
-            .SetMute(muted, std::ptr::null())
-            .map_err(|e| format!("SetMute failed: {e}"))
-    }
-}
-
 pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
     if device_id.trim().is_empty() {
         return Err("Audio device ID cannot be empty".to_string());
@@ -264,9 +243,8 @@ pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
     let id_pcwstr = PCWSTR::from_raw(wide_id.as_ptr());
 
     unsafe {
-        let policy: IPolicyConfig =
-            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-                .map_err(|e| format!("Failed to create IPolicyConfig client: {e}"))?;
+        let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .map_err(|e| format!("Failed to create IPolicyConfig client: {e}"))?;
 
         for role in [eConsole, eMultimedia, eCommunications] {
             policy
@@ -536,7 +514,9 @@ pub fn run_audio_watcher(tx: tokio::sync::mpsc::UnboundedSender<AudioWatchEvent>
                 }
                 .into();
                 unsafe {
-                    enumerator.RegisterEndpointNotificationCallback(&client).ok();
+                    enumerator
+                        .RegisterEndpointNotificationCallback(&client)
+                        .ok();
                 }
                 inner.device_client = Some(client);
                 inner.enumerator = Some(enumerator);

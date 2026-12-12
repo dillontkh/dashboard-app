@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -247,7 +247,11 @@ impl SpectrumAnalyzer {
         let mut smoothed_targets = target_bands;
         if input_active {
             for i in 0..VISUALIZER_BAND_COUNT {
-                let left = if i > 0 { target_bands[i - 1] } else { target_bands[i] };
+                let left = if i > 0 {
+                    target_bands[i - 1]
+                } else {
+                    target_bands[i]
+                };
                 let right = if i + 1 < VISUALIZER_BAND_COUNT {
                     target_bands[i + 1]
                 } else {
@@ -296,7 +300,9 @@ impl ComGuard {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_ok() {
-                Ok(Self { should_uninit: true })
+                Ok(Self {
+                    should_uninit: true,
+                })
             } else if hr == RPC_E_CHANGED_MODE {
                 Ok(Self {
                     should_uninit: false,
@@ -329,11 +335,7 @@ fn default_render_endpoint_and_id(enumerator: &IMMDeviceEnumerator) -> Option<(I
             CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
             s
         };
-        if id.is_empty() {
-            None
-        } else {
-            Some((dev, id))
-        }
+        if id.is_empty() { None } else { Some((dev, id)) }
     }
 }
 
@@ -401,9 +403,12 @@ fn decode_interleaved_to_mono(
         for c in 0..ch {
             let s_off = frame_off + c * bps;
             let sample = match (fmt.is_float, fmt.bits_per_sample) {
-                (true, 32) => {
-                    f32::from_le_bytes([bytes[s_off], bytes[s_off + 1], bytes[s_off + 2], bytes[s_off + 3]])
-                }
+                (true, 32) => f32::from_le_bytes([
+                    bytes[s_off],
+                    bytes[s_off + 1],
+                    bytes[s_off + 2],
+                    bytes[s_off + 3],
+                ]),
                 (false, 16) => {
                     let v = i16::from_le_bytes([bytes[s_off], bytes[s_off + 1]]);
                     (v as f32) / 32_768.0
@@ -493,7 +498,9 @@ pub fn run_loopback_capture_loop(
     let Ok(_com) = ComGuard::new() else {
         return;
     };
-    let Ok(enumerator) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
         return;
     };
 
@@ -584,6 +591,13 @@ pub fn run_loopback_capture_loop(
                 analyzer.push_silence(count);
             } else {
                 let byte_len = count.saturating_mul(bytes_per_frame);
+                // SAFETY: `data_ptr` is non-null and `byte_len` bytes long per
+                // the WASAPI contract: GetBuffer just handed us `frames_read`
+                // frames of exactly `bytes_per_frame` bytes each from the
+                // device mix format, and the buffer stays valid until the
+                // matching ReleaseBuffer below. We only read (no write), and
+                // `decode_interleaved_to_mono` copies into owned storage
+                // without retaining the slice.
                 let slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
                 decode_interleaved_to_mono(slice, count, active_stream.format, &mut mono_scratch);
                 analyzer.push_samples(&mono_scratch);

@@ -17,7 +17,7 @@ use iced::border::Radius;
 use iced::mouse;
 use iced::touch;
 use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, event::Status};
-use iced::widget::{button, column, container, row, Space, text};
+use iced::widget::{Space, button, column, container, row, text};
 use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::config::{
@@ -46,9 +46,19 @@ pub enum UiMessage {
     SelectPlaybackDevice(String),
     LaunchItem(String),
     MoveWidget(WidgetKind, MoveDirection),
-    DropWidget { kind: WidgetKind, target: DropTarget },
-    ResizeColumns { left_col: usize, delta_px: f32 },
-    ResizeRows { col: usize, top_row: usize, delta_px: f32 },
+    DropWidget {
+        kind: WidgetKind,
+        target: DropTarget,
+    },
+    ResizeColumns {
+        left_col: usize,
+        delta_px: f32,
+    },
+    ResizeRows {
+        col: usize,
+        top_row: usize,
+        delta_px: f32,
+    },
     ResetColumnSizes,
     ResetRowSizes(usize),
     CommitLayoutResize,
@@ -63,7 +73,10 @@ pub enum UiMessage {
     AddLauncher,
     RemoveLauncher(usize),
     /// Move the launcher at `from` so it ends up at index `to` (drop target of a drag).
-    DropLauncher { from: usize, to: usize },
+    DropLauncher {
+        from: usize,
+        to: usize,
+    },
     /// Collapse/expand a launcher card in settings. UI state only; not persisted.
     ToggleLauncherExpanded(usize),
     /// A launcher-card drag started (`true`) or ended. The app keeps the settings window
@@ -175,7 +188,9 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
                             let now = Instant::now();
                             if state
                                 .last_click_at
-                                .map(|prev| now.saturating_duration_since(prev) <= double_click_window)
+                                .map(|prev| {
+                                    now.saturating_duration_since(prev) <= double_click_window
+                                })
                                 .unwrap_or(false)
                             {
                                 state.last_click_at = None;
@@ -222,9 +237,7 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
                         return (Status::Captured, None);
                     }
                 }
-                touch::Event::FingerMoved { id, position }
-                    if state.active_finger == Some(id) =>
-                {
+                touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
                     let msg = state.last_pos.and_then(|prev| emit_delta(prev, position));
                     state.last_pos = Some(position);
                     return (Status::Captured, msg);
@@ -414,10 +427,13 @@ fn render_widget<'a>(
         .style(theme::edit_overlay_bar_style(palette));
 
     container(
-        column![edit_bar, container(content).width(Length::Fill).height(Length::Fill)]
-            .spacing(0)
-            .width(Length::Fill)
-            .height(Length::Fill),
+        column![
+            edit_bar,
+            container(content).width(Length::Fill).height(Length::Fill)
+        ]
+        .spacing(0)
+        .width(Length::Fill)
+        .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)

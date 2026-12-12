@@ -367,10 +367,16 @@ impl<'a> LauncherList<'a> {
             .clamp(0.001, 0.05);
         state.last_auto_scroll = Some(now);
 
+        // MAX_SPEED is px per second at the very edge. The factor is clamped to
+        // 0..=1 because drags are tracked past the viewport bounds — without the
+        // clamp, dragging far above/below the list would accelerate without bound.
         let speed = if drag.pos.y < viewport.y + EDGE_ZONE {
-            -MAX_SPEED * (1.0 - (drag.pos.y - viewport.y) / EDGE_ZONE)
+            let factor = (1.0 - (drag.pos.y - viewport.y) / EDGE_ZONE).clamp(0.0, 1.0);
+            -MAX_SPEED * factor
         } else if drag.pos.y > viewport.y + viewport.height - EDGE_ZONE {
-            MAX_SPEED * (1.0 - (viewport.y + viewport.height - drag.pos.y) / EDGE_ZONE)
+            let factor =
+                (1.0 - (viewport.y + viewport.height - drag.pos.y) / EDGE_ZONE).clamp(0.0, 1.0);
+            MAX_SPEED * factor
         } else {
             return None;
         };
@@ -844,22 +850,26 @@ impl<'a> Widget<UiMessage, Theme, Renderer> for LauncherList<'a> {
         if state.drag.is_none() {
             if let Some(pos) = cursor.position() {
                 if let Some(index) = self.handle_at(layout, pos) {
-                    let h = Self::handle_rect(layout.children().nth(index).unwrap());
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle {
-                                x: h.x - 4.0,
-                                width: h.width + 8.0,
-                                ..h
+                    // handle_at returns an index over the same layout children,
+                    // but stay panic-free if its iteration ever changes.
+                    if let Some(child) = layout.children().nth(index) {
+                        let h = Self::handle_rect(child);
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle {
+                                    x: h.x - 4.0,
+                                    width: h.width + 8.0,
+                                    ..h
+                                },
+                                border: Border {
+                                    radius: Radius::from(8.0),
+                                    ..Border::default()
+                                },
+                                shadow: Shadow::default(),
                             },
-                            border: Border {
-                                radius: Radius::from(8.0),
-                                ..Border::default()
-                            },
-                            shadow: Shadow::default(),
-                        },
-                        Background::Color(self.palette.bg_hover),
-                    );
+                            Background::Color(self.palette.bg_hover),
+                        );
+                    }
                 } else if let Some(card) =
                     self.card_at(layout, pos).and_then(|index| cards.get(index))
                 {
