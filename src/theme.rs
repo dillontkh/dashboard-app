@@ -250,10 +250,13 @@ pub fn resolve(mode: ThemeMode, custom: &ThemeCustomization) -> AppPalette {
 
     if let Some(accent) = parse(&o.accent) {
         p.accent_blue = accent;
-        if o.accent_hover.is_none() {
+        // Derive when there is no *usable* override: an unparsable string
+        // falls back to the built-in palette below, which would clash with
+        // the custom accent, so derivation must win over the invalid string.
+        if parse(&o.accent_hover).is_none() {
             p.accent_hover = darken(accent, 0.13);
         }
-        if o.accent_pressed.is_none() {
+        if parse(&o.accent_pressed).is_none() {
             p.accent_pressed = darken(accent, 0.24);
         }
     }
@@ -826,6 +829,30 @@ mod tests {
         // Derived hover/pressed are strictly darker than the custom accent.
         assert!(accent_luma(p.accent_hover) < accent_luma(p.accent_blue));
         assert!(accent_luma(p.accent_pressed) < accent_luma(p.accent_hover));
+    }
+
+    #[test]
+    fn resolve_derives_hover_pressed_when_override_hex_is_invalid() {
+        let with_invalid = ThemeCustomization {
+            dark: Some(ThemeOverrides {
+                accent: Some("#A855F7".into()),
+                accent_hover: Some("not-a-color".into()),
+                accent_pressed: Some("#XYZ".into()),
+                ..ThemeOverrides::default()
+            }),
+            light: None,
+        };
+        let without = ThemeCustomization {
+            dark: Some(ThemeOverrides {
+                accent: Some("#A855F7".into()),
+                ..ThemeOverrides::default()
+            }),
+            light: None,
+        };
+        let p_invalid = resolve(ThemeMode::Dark, &with_invalid);
+        let p_derived = resolve(ThemeMode::Dark, &without);
+        assert_eq!(p_invalid.accent_hover, p_derived.accent_hover);
+        assert_eq!(p_invalid.accent_pressed, p_derived.accent_pressed);
     }
 
     #[test]

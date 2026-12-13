@@ -1,6 +1,7 @@
+use super::com::ComGuard;
 use crate::types::{AudioDevice, AudioDeviceKind, AudioState};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
@@ -10,10 +11,7 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows_core::{
     GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, implement, interface,
 };
@@ -67,39 +65,6 @@ unsafe trait IPolicyConfig: IUnknown {
     ) -> HRESULT;
     unsafe fn set_default_endpoint(&self, device_id: PCWSTR, role: ERole) -> HRESULT;
     unsafe fn set_endpoint_visibility(&self, device_id: PCWSTR, visible: i32) -> HRESULT;
-}
-
-struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    fn new() -> Result<Self, String> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_ok() {
-                Ok(Self {
-                    should_uninit: true,
-                })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self {
-                    should_uninit: false,
-                })
-            } else {
-                Err(format!("CoInitializeEx failed: {hr:?}"))
-            }
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
@@ -437,9 +402,9 @@ const MAX_NO_DEVICE_RETRIES: u8 = 3;
 /// these, so the variants only exist for debugging/logging purposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioWatchEvent {
-    VolumeChanged,
-    DefaultDeviceChanged,
-    DeviceListChanged,
+    Volume,
+    DefaultDevice,
+    DeviceList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,7 +688,7 @@ impl WatcherBackend for ComWatcherBackend {
     }
 
     fn notify_state_refresh(&mut self) {
-        let _ = self.app_tx.send(AudioWatchEvent::VolumeChanged);
+        let _ = self.app_tx.send(AudioWatchEvent::Volume);
     }
 }
 
@@ -793,7 +758,7 @@ struct VolumeNotificationClient {
 impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationClient_Impl {
     fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
         // Notifications arrive on audio threads; just signal, no COM work or locks here.
-        let _ = self.tx.send(AudioWatchEvent::VolumeChanged);
+        let _ = self.tx.send(AudioWatchEvent::Volume);
         Ok(())
     }
 }
@@ -815,13 +780,13 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
             .send(WatcherCommand::DeviceChanged(pcwstr_to_option(
                 pwstrdeviceid,
             )));
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceListChanged);
+        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
         let _ = self.cmd_tx.send(WatcherCommand::Reconcile { force: false });
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceListChanged);
+        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
         Ok(())
     }
 
@@ -831,7 +796,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
             .send(WatcherCommand::DeviceChanged(pcwstr_to_option(
                 pwstrdeviceid,
             )));
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceListChanged);
+        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
         Ok(())
     }
 
@@ -844,7 +809,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         if flow == eRender {
             let _ = self.cmd_tx.send(WatcherCommand::Reconcile { force: false });
             if role == eConsole {
-                let _ = self.app_tx.send(AudioWatchEvent::DefaultDeviceChanged);
+                let _ = self.app_tx.send(AudioWatchEvent::DefaultDevice);
             }
         }
         Ok(())

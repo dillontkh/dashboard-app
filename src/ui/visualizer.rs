@@ -34,7 +34,7 @@ fn sample_band(values: &[f32; VISUALIZER_BAND_COUNT], frac: f32) -> f32 {
     (values[i0] * (1.0 - t) + values[i1] * t).clamp(0.0, 1.0)
 }
 
-impl<'a, Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'a> {
+impl<Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'_> {
     fn size(&self) -> Size<Length> {
         Size {
             width: Length::Fill,

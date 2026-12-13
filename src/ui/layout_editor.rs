@@ -2,9 +2,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::mouse;
 use iced::touch;
-use iced::widget::canvas::{
-    self, Canvas, Event, Frame, Geometry, LineCap, Path, Stroke, event::Status,
-};
+use iced::widget::canvas::{self, Event, Frame, Geometry, LineCap, Path, Stroke, event::Status};
 use iced::{Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme};
 
 use crate::config::{DashboardLayout, DropTarget, WidgetKind};
@@ -34,9 +32,23 @@ struct ReplicaState {
     hover_target: Option<DropTarget>,
 }
 
+#[derive(Clone)]
 struct LayoutReplicaProgram<'a> {
     layout: &'a DashboardLayout,
     palette: AppPalette,
+}
+
+impl super::UnfocusReset<ReplicaState> for LayoutReplicaProgram<'_> {
+    fn reset_on_unfocus(&self, state: &mut ReplicaState) -> (bool, Option<UiMessage>) {
+        // Cancel (do NOT commit a drop): the user alt-tabbed away mid-drag,
+        // so a surprise widget move on refocus would be unwelcome. This
+        // deliberately differs from FingerLost, which commits.
+        let changed = state.dragging.is_some() || state.active_finger.is_some();
+        state.dragging = None;
+        state.active_finger = None;
+        state.hover_target = None;
+        (changed, None)
+    }
 }
 
 fn compute_geometry(
@@ -314,7 +326,7 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
     }
 }
 
-impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a> {
+impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
     type State = ReplicaState;
 
     fn update(
@@ -560,9 +572,10 @@ impl<'a> canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'a
     }
 }
 
-pub fn view<'a>(layout: &'a DashboardLayout, palette: AppPalette) -> Element<'a, UiMessage> {
-    Canvas::new(LayoutReplicaProgram { layout, palette })
-        .width(Length::Fill)
-        .height(Length::Fixed(240.0))
-        .into()
+pub fn view(layout: &DashboardLayout, palette: AppPalette) -> Element<'_, UiMessage> {
+    Element::new(
+        super::UnfocusCanvas::new(LayoutReplicaProgram { layout, palette })
+            .width(Length::Fill)
+            .height(Length::Fixed(240.0)),
+    )
 }

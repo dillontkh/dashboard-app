@@ -438,6 +438,12 @@ fn sync_subclass(hwnd: HWND, no_activate: bool, allow_minimize: bool, enforce_to
             return;
         }
 
+        // SAFETY: `hook_ptr` is our own `dashboard_wndproc` (a valid
+        // `extern "system"` fn with the standard WNDPROC signature), and the
+        // previous proc returned here is stored and chained to via
+        // `CallWindowProcW` in `dashboard_wndproc`. Manual subclassing (not
+        // `SetWindowSubclass`) because iced/winit owns window creation; the
+        // entry is removed on `WM_NCDESTROY`.
         let orig_wndproc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr);
         if let Ok(mut map) = hooks_map().lock() {
             map.insert(
@@ -609,8 +615,10 @@ pub fn set_frosted_glass(raw_handle: RawWindowHandle, enabled: bool, dark_theme:
 pub fn primary_monitor_centered_position(width: f32, height: f32) -> Option<(f32, f32)> {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO::default();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if !GetMonitorInfoW(hmon, &mut info).as_bool() {
             return None;
         }
@@ -670,6 +678,10 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
             let quoted = format!("\"{}\"", exe_path.display());
             let mut wide: Vec<u16> = quoted.encode_utf16().collect();
             wide.push(0);
+            // SAFETY: `wide` is a live, NUL-terminated UTF-16 buffer owned by
+            // this scope for the whole `RegSetValueExW` call below; the byte
+            // slice is exactly its backing store (no padding/alignment games:
+            // REG_SZ expects the raw UTF-16 bytes including the terminator).
             let byte_slice = std::slice::from_raw_parts(
                 wide.as_ptr() as *const u8,
                 wide.len() * std::mem::size_of::<u16>(),

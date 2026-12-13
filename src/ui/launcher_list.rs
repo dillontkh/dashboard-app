@@ -110,9 +110,6 @@ struct LauncherListState {
     /// finger that pressed it (`None` for the mouse).
     pressed: Option<usize>,
     pressed_finger: Option<touch::Finger>,
-    /// Scroll translation of the enclosing scrollable, learned from recent cursor moves so
-    /// drags keep tracking while the pointer is outside of it.
-    scroll_translation: Option<Vector>,
     /// Vertical slide of each non-dragged card while dragging (parallel to `cards`).
     slides: Vec<Option<Slide>>,
     /// Slide of the gap placeholder's top edge while dragging.
@@ -133,6 +130,12 @@ pub struct LauncherList<'a> {
     ids: Vec<String>,
     spacing: f32,
     palette: AppPalette,
+}
+
+/// Window→content translation imposed by the enclosing scrollable, derived
+/// from the handed-in viewport and content bounds (see `on_event`).
+fn scroll_translation(viewport: &Rectangle, content_bounds: Rectangle) -> Vector {
+    Vector::new(viewport.x - content_bounds.x, viewport.y - content_bounds.y)
 }
 
 /// Vertical offset card `i` slides to when dragged card `dragged` is destined for `target`.
@@ -492,7 +495,7 @@ impl<'a> LauncherList<'a> {
     }
 }
 
-impl<'a> Widget<UiMessage, Theme, Renderer> for LauncherList<'a> {
+impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<LauncherListState>()
     }
@@ -569,13 +572,22 @@ impl<'a> Widget<UiMessage, Theme, Renderer> for LauncherList<'a> {
     ) -> Status {
         let now = Instant::now();
 
-        // Remember how the scrollable offsets the cursor so we can map raw window
-        // positions (pointer outside the scrollable, touch) into content coordinates.
+        // Scroll translation, derived fresh from the layout/viewport the
+        // scrollable hands us: content viewport origin minus content bounds
+        // origin is exactly the scroll offset for this padding-less
+        // scrollable (the same derivation `auto_scroll_step` relies on).
+        // Deriving per event means touch drags track correctly with no
+        // preceding mouse move, and wheel/scrollbar/auto scrolls cannot
+        // leave a stale learned value behind.
+        let translation = scroll_translation(viewport, layout.bounds());
         if let Event::Mouse(mouse::Event::CursorMoved { position }) = &event {
             if let Some(p) = cursor.position() {
-                tree.state
-                    .downcast_mut::<LauncherListState>()
-                    .scroll_translation = Some(p - *position);
+                let learned = p - *position;
+                debug_assert!(
+                    (learned.x - translation.x).abs() < 1.0
+                        && (learned.y - translation.y).abs() < 1.0,
+                    "derived scroll translation {translation:?} != mouse-learned {learned:?}"
+                );
             }
         }
 
@@ -616,7 +628,6 @@ impl<'a> Widget<UiMessage, Theme, Renderer> for LauncherList<'a> {
         }
 
         let state = tree.state.downcast_mut::<LauncherListState>();
-        let translation = state.scroll_translation.unwrap_or(Vector::ZERO);
         // All pointer positions are kept in content coordinates (the same frame as the
         // card layouts). The scrollable hands us an already-translated cursor when the
         // mouse is over it; raw event positions are window coordinates and need the
@@ -1224,6 +1235,20 @@ mod tests {
         assert_eq!(
             state.slides[2].as_ref().map(|s| s.to),
             Some(-(CARD_H + SPACING))
+        );
+    }
+
+    #[test]
+    fn scroll_translation_is_viewport_minus_content_bounds() {
+        let viewport = Rectangle::new(Point::new(40.0, 100.0), Size::new(600.0, 400.0));
+        // Unscrolled: content top aligns with viewport top.
+        let bounds = Rectangle::new(Point::new(40.0, 100.0), Size::new(600.0, 900.0));
+        assert_eq!(scroll_translation(&viewport, bounds), Vector::ZERO);
+        // Scrolled down 250px: content bounds sit 250px above the viewport.
+        let bounds = Rectangle::new(Point::new(40.0, -150.0), Size::new(600.0, 900.0));
+        assert_eq!(
+            scroll_translation(&viewport, bounds),
+            Vector::new(0.0, 250.0)
         );
     }
 }

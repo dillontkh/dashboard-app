@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::mouse;
@@ -361,6 +364,7 @@ struct SplitHandleState {
     last_click_at: Option<Instant>,
 }
 
+#[derive(Clone)]
 struct SplitHandleProgram {
     axis: SplitAxis,
     edit_mode: bool,
@@ -443,7 +447,12 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
                 }
                 mouse::Event::CursorMoved { position } if state.dragging_mouse => {
                     let msg = state.last_pos.and_then(|prev| emit_delta(prev, position));
-                    state.last_pos = Some(position);
+                    // Only consume the anchor when a delta was emitted;
+                    // otherwise sub-threshold moves accumulate against the
+                    // old anchor instead of being silently lost.
+                    if msg.is_some() {
+                        state.last_pos = Some(position);
+                    }
                     return (Status::Captured, msg);
                 }
                 mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging_mouse => {
@@ -475,7 +484,10 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
                 }
                 touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
                     let msg = state.last_pos.and_then(|prev| emit_delta(prev, position));
-                    state.last_pos = Some(position);
+                    // Same anchor rule as the mouse arm (see above).
+                    if msg.is_some() {
+                        state.last_pos = Some(position);
+                    }
                     return (Status::Captured, msg);
                 }
                 touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
@@ -555,12 +567,12 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
     }
 }
 
-fn edit_move_btn<'a>(
-    label: &'a str,
+fn edit_move_btn(
+    label: &str,
     enabled: bool,
     msg: UiMessage,
     palette: AppPalette,
-) -> Element<'a, UiMessage> {
+) -> Element<'_, UiMessage> {
     let mut btn = button(
         container(
             text(label)
@@ -677,7 +689,188 @@ fn render_widget<'a>(
     .into()
 }
 
-pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> {
+/// Programs wrapped by [`UnfocusCanvas`] can cancel their drag state when
+/// the window loses focus. Returns `(changed, message_to_publish)`.
+pub trait UnfocusReset<State> {
+    fn reset_on_unfocus(&self, state: &mut State) -> (bool, Option<UiMessage>);
+}
+
+impl UnfocusReset<SplitHandleState> for SplitHandleProgram {
+    fn reset_on_unfocus(&self, state: &mut SplitHandleState) -> (bool, Option<UiMessage>) {
+        let changed = state.dragging_mouse || state.active_finger.is_some();
+        if changed {
+            state.dragging_mouse = false;
+            state.active_finger = None;
+            state.last_pos = None;
+            // Release semantics: persist the partial resize (same message a
+            // button release emits). Guarded on an actual drag above, so a
+            // plain Alt-Tab never writes config.
+            (true, Some(UiMessage::CommitLayoutResize))
+        } else {
+            (false, None)
+        }
+    }
+}
+
+/// A `canvas::Program` cannot react to window unfocus: `canvas::Event` has
+/// no window variants and `Canvas` drops `Event::Window` before dispatch.
+/// This wrapper widget intercepts `Window(Unfocused)`, resets the program
+/// state (via the child tree `Canvas` owns), and delegates everything else
+/// to the inner `Canvas`.
+pub struct UnfocusCanvas<P: canvas::Program<UiMessage, Theme, Renderer>> {
+    program: P,
+    canvas: Canvas<P, UiMessage, Theme, Renderer>,
+}
+
+impl<P: Clone + canvas::Program<UiMessage, Theme, Renderer>> UnfocusCanvas<P> {
+    pub fn new(program: P) -> Self {
+        let canvas = Canvas::new(program.clone());
+        Self { program, canvas }
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.canvas = self.canvas.width(width);
+        self
+    }
+
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.canvas = self.canvas.height(height);
+        self
+    }
+}
+
+/// A fresh tree for the inner Canvas (its `Widget::state`/`children`).
+fn canvas_child_tree<P: canvas::Program<UiMessage, Theme, Renderer>>(
+    canvas: &Canvas<P, UiMessage, Theme, Renderer>,
+) -> Tree {
+    Tree {
+        tag: canvas.tag(),
+        state: canvas.state(),
+        children: canvas.children(),
+    }
+}
+
+impl<P> Widget<UiMessage, Theme, Renderer> for UnfocusCanvas<P>
+where
+    P: canvas::Program<UiMessage, Theme, Renderer> + UnfocusReset<P::State>,
+{
+    fn tag(&self) -> tree::Tag {
+        struct Tag<T>(T);
+        tree::Tag::of::<Tag<P::State>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![canvas_child_tree(&self.canvas)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let wanted = self.canvas.tag();
+        let needs_new = tree.children.len() != 1 || tree.children[0].tag != wanted;
+        if needs_new {
+            tree.children.clear();
+            tree.children.push(canvas_child_tree(&self.canvas));
+        }
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.canvas.size()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        match tree.children.first_mut() {
+            Some(child) => self.canvas.layout(child, renderer, limits),
+            None => {
+                let mut scratch = canvas_child_tree(&self.canvas);
+                self.canvas.layout(&mut scratch, renderer, limits)
+            }
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, UiMessage>,
+        viewport: &Rectangle,
+    ) -> iced::event::Status {
+        if matches!(event, iced::Event::Window(iced::window::Event::Unfocused)) {
+            let Some(child) = tree.children.first_mut() else {
+                return iced::event::Status::Ignored;
+            };
+            // The child tree is the inner Canvas's own tree, so its state
+            // is exactly `P::State` (downcast_mut panics on mismatch).
+            let state = child.state.downcast_mut::<P::State>();
+            let (changed, message) = self.program.reset_on_unfocus(state);
+            if let Some(message) = message {
+                shell.publish(message);
+            }
+            return if changed {
+                iced::event::Status::Captured
+            } else {
+                iced::event::Status::Ignored
+            };
+        }
+        match tree.children.first_mut() {
+            Some(child) => self.canvas.on_event(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            ),
+            None => iced::event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        match tree.children.first() {
+            Some(child) => self
+                .canvas
+                .mouse_interaction(child, layout, cursor, viewport, renderer),
+            None => mouse::Interaction::None,
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        match tree.children.first() {
+            Some(child) => self
+                .canvas
+                .draw(child, renderer, theme, style, layout, cursor, viewport),
+            None => {
+                let scratch = canvas_child_tree(&self.canvas);
+                self.canvas
+                    .draw(&scratch, renderer, theme, style, layout, cursor, viewport)
+            }
+        }
+    }
+}
+
+pub fn view_dashboard(vm: DashboardViewModel<'_>) -> Element<'_, UiMessage> {
     // With frosted glass, the window surface is transparent and the gaps are
     // painted here: the Background color at the configured background
     // transparency (this IS the acrylic tint), while widget cards carry their
@@ -702,7 +895,7 @@ pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> 
 
     for (c_pos, (col_idx, col_weight, slots)) in columns.iter().enumerate() {
         if c_pos > 0 {
-            let v_split = Canvas::new(SplitHandleProgram {
+            let v_split = UnfocusCanvas::new(SplitHandleProgram {
                 axis: SplitAxis::Vertical {
                     left_col: c_pos - 1,
                 },
@@ -711,13 +904,13 @@ pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> 
             })
             .width(Length::Fixed(splitter_size))
             .height(Length::Fill);
-            main_row = main_row.push(v_split);
+            main_row = main_row.push(Element::new(v_split));
         }
 
         let mut col_stack = column![].width(Length::Fill).height(Length::Fill);
         for (r_pos, slot) in slots.iter().enumerate() {
             if r_pos > 0 {
-                let h_split = Canvas::new(SplitHandleProgram {
+                let h_split = UnfocusCanvas::new(SplitHandleProgram {
                     axis: SplitAxis::Horizontal {
                         col: *col_idx,
                         top_row: r_pos - 1,
@@ -727,7 +920,7 @@ pub fn view_dashboard<'a>(vm: DashboardViewModel<'a>) -> Element<'a, UiMessage> 
                 })
                 .width(Length::Fill)
                 .height(Length::Fixed(splitter_size));
-                col_stack = col_stack.push(h_split);
+                col_stack = col_stack.push(Element::new(h_split));
             }
 
             let show_done = !first_widget_seen;
@@ -858,5 +1051,48 @@ mod tests {
         // A colored one takes over the hue as well.
         picker.follow_color(theme::parse_hex_color("#FF0000").unwrap());
         assert!(picker.hue.abs() < 1e-5 || (picker.hue - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_handle_slow_drags_accumulate_past_the_emit_threshold() {
+        use iced::widget::canvas::Program as _;
+
+        let program = SplitHandleProgram {
+            axis: SplitAxis::Vertical { left_col: 0 },
+            edit_mode: true,
+            palette: palette(ThemeMode::Dark),
+        };
+        let mut state = SplitHandleState::default();
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let at = |x: f32| mouse::Cursor::Available(Point::new(x, 10.0));
+        let moved = |x: f32| {
+            canvas::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, 10.0),
+            })
+        };
+
+        // Press at x=10 (starts the drag; no message).
+        let (status, msg) = program.update(
+            &mut state,
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            at(10.0),
+        );
+        assert_eq!(status, Status::Captured);
+        assert!(msg.is_none());
+
+        // Sub-threshold moves emit nothing and must not lose distance.
+        for x in [10.2, 10.4] {
+            let (status, msg) = program.update(&mut state, moved(x), bounds, at(x));
+            assert_eq!(status, Status::Captured);
+            assert!(msg.is_none(), "0.4px from anchor must not emit yet");
+        }
+
+        // Crossing 0.5px from the ORIGINAL anchor emits the full delta.
+        let (_, msg) = program.update(&mut state, moved(10.6), bounds, at(10.6));
+        assert!(matches!(
+            msg,
+            Some(UiMessage::ResizeColumns { left_col: 0, delta_px }) if (delta_px - 0.6).abs() < 1e-4
+        ));
     }
 }

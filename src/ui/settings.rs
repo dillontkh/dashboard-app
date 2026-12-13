@@ -69,12 +69,12 @@ fn vertical_hairline(palette: AppPalette) -> Element<'static, UiMessage> {
         .into()
 }
 
-fn nav_item<'a>(
-    label: &'a str,
+fn nav_item(
+    label: &str,
     tab: SettingsTab,
     active: SettingsTab,
     palette: AppPalette,
-) -> Element<'a, UiMessage> {
+) -> Element<'_, UiMessage> {
     let is_active = tab == active;
     let btn = button(
         container(text(label).size(15).font(theme::font_weight(if is_active {
@@ -99,12 +99,12 @@ fn nav_item<'a>(
     }
 }
 
-fn mode_button<'a>(
-    label: &'a str,
+fn mode_button(
+    label: &str,
     mode: DisplayMode,
     current: DisplayMode,
     palette: AppPalette,
-) -> Element<'a, UiMessage> {
+) -> Element<'_, UiMessage> {
     let active = mode == current;
     let btn = button(
         container(text(label).size(13).font(theme::font_weight(if active {
@@ -155,12 +155,12 @@ fn transparency_slider<'a>(
     .into()
 }
 
-fn segment_button<'a>(
-    label: &'a str,
+fn segment_button(
+    label: &str,
     active: bool,
     msg: UiMessage,
     palette: AppPalette,
-) -> Element<'a, UiMessage> {
+) -> Element<'_, UiMessage> {
     let btn = button(
         container(text(label).size(14).font(theme::font_weight(if active {
             iced::font::Weight::Bold

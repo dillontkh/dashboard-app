@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 
 pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
+/// Accepted range for `telemetry_interval_ms` (single source of truth; the
+/// settings UI and reload paths clamp through these).
+pub const TELEMETRY_INTERVAL_MIN_MS: u64 = 250;
+pub const TELEMETRY_INTERVAL_MAX_MS: u64 = 60_000;
+
+/// Hard ceiling for hand-edited window sizes.
+const MAX_WINDOW_DIMENSION: f32 = 16_384.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayMode {
@@ -740,20 +748,34 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn migrate_and_normalize(&mut self) -> bool {
+        // A config from a newer binary: load the fields we know, apply no
+        // migrations, and never report a change (so startup won't rewrite it
+        // and silently drop future fields). The version-agnostic sanitizers
+        // below (finite/clamp/dedupe) still run in-memory so a hand-edited or
+        // downgraded file can't feed NaN/huge values into the UI; they just
+        // aren't persisted until some later user-triggered save — accepted
+        // residual for a personal app.
+        let future_version = self.config_version > CURRENT_CONFIG_VERSION;
+        if future_version {
+            crate::app_log::log_line(&format!(
+                "config version {} is newer than supported {}; loading known fields without migration",
+                self.config_version, CURRENT_CONFIG_VERSION
+            ));
+        }
         let mut changed = false;
-        if self.config_version < 1 {
+        if !future_version && self.config_version < 1 {
             if self.telemetry_interval_ms == 1000 {
                 self.telemetry_interval_ms = default_interval_ms();
             }
             changed = true;
         }
-        if self.config_version < 2 {
+        if !future_version && self.config_version < 2 {
             if self.window.fullscreen && self.window.display_mode == DisplayMode::Windowed {
                 self.window.display_mode = DisplayMode::Borderless;
             }
             changed = true;
         }
-        if self.config_version < 3 {
+        if !future_version && self.config_version < 3 {
             let has_visualizer = self
                 .layout
                 .widgets
@@ -787,83 +809,236 @@ impl AppConfig {
                     });
                 }
             }
-            self.config_version = CURRENT_CONFIG_VERSION;
+            self.config_version = self.config_version.max(3);
             changed = true;
         }
         // Clamp hand-edited transparency values into range; report the change
-        // so the normalized values are persisted.
-        let bg = self.background_transparency.clamp(0.0, 1.0);
-        if (bg - self.background_transparency).abs() > f32::EPSILON {
+        // so the normalized values are persisted. `clamp(NaN)` is NaN, so
+        // non-finite values (hand-edited `nan` in TOML) fall back to defaults.
+        fn sanitize_transparency(value: f32, default: f32) -> f32 {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                default
+            }
+        }
+        let bg = sanitize_transparency(
+            self.background_transparency,
+            default_background_transparency(),
+        );
+        if bg != self.background_transparency {
             self.background_transparency = bg;
             changed = true;
         }
-        let card = self.card_transparency.clamp(0.0, 1.0);
-        if (card - self.card_transparency).abs() > f32::EPSILON {
+        let card = sanitize_transparency(self.card_transparency, default_card_transparency());
+        if card != self.card_transparency {
             self.card_transparency = card;
             changed = true;
         }
+        let clamped_interval = self
+            .telemetry_interval_ms
+            .clamp(TELEMETRY_INTERVAL_MIN_MS, TELEMETRY_INTERVAL_MAX_MS);
+        if clamped_interval != self.telemetry_interval_ms {
+            self.telemetry_interval_ms = clamped_interval;
+            changed = true;
+        }
+        // Window sizes: non-finite or non-positive hand-edits fall back to the
+        // struct defaults; finite-huge values are clamped to a sane ceiling.
+        fn sanitize_dim(value: f32, default: f32) -> f32 {
+            if value.is_finite() && value > 0.0 {
+                value.min(MAX_WINDOW_DIMENSION)
+            } else {
+                default
+            }
+        }
+        let dims = [
+            (
+                sanitize_dim(self.window.width, default_width()),
+                &mut self.window.width,
+            ),
+            (
+                sanitize_dim(self.window.height, default_height()),
+                &mut self.window.height,
+            ),
+            (
+                sanitize_dim(self.settings_window.width, default_settings_width()),
+                &mut self.settings_window.width,
+            ),
+            (
+                sanitize_dim(self.settings_window.height, default_settings_height()),
+                &mut self.settings_window.height,
+            ),
+        ];
+        for (sanitized, slot) in dims {
+            if sanitized != *slot {
+                *slot = sanitized;
+                changed = true;
+            }
+        }
+        // Launcher ids must be unique (settings expansion state is keyed by id):
+        // regenerate empties/duplicates deterministically. Renames made here are
+        // in-memory until the next save persists them.
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (idx, item) in self.launchers.iter_mut().enumerate() {
+            let base = if item.id.trim().is_empty() {
+                format!("launcher-{}", idx + 1)
+            } else {
+                item.id.clone()
+            };
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while seen_ids.contains(&candidate) {
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            if candidate != item.id {
+                item.id.clone_from(&candidate);
+                changed = true;
+            }
+            seen_ids.insert(candidate);
+        }
+        // Fold layout repairs into `changed` so they are persisted.
+        let layout_before = self.layout.clone();
         self.layout.normalize();
-        changed
+        if self.layout != layout_before {
+            changed = true;
+        }
+        // Future-version files are sanitized in-memory only: reporting a
+        // change here would make startup rewrite (and truncate) them.
+        changed && !future_version
     }
 }
 
-pub fn config_path() -> PathBuf {
+/// `%APPDATA%/xeneon-dashboard` (or `./xeneon-dashboard` when no config dir
+/// is known). Single source for the config file and the logs directory.
+pub fn config_base_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("xeneon-dashboard").join("config.toml")
+    base.join("xeneon-dashboard")
 }
 
+pub fn config_path() -> PathBuf {
+    config_base_dir().join("config.toml")
+}
+
+#[cfg(test)]
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read config '{}': {e}", path.display()))?;
-    let mut cfg = toml::from_str::<AppConfig>(&raw)
+    parse_config_str(&raw, path)
+}
+
+/// Parse + migrate from an already-read string. The watcher path reads the
+/// file bytes once, hashes them, and parses from the same bytes — no second
+/// read that could observe a different write.
+pub fn parse_config_str(raw: &str, path: &Path) -> Result<AppConfig, String> {
+    let mut cfg = toml::from_str::<AppConfig>(raw)
         .map_err(|e| format!("Failed to parse config '{}': {e}", path.display()))?;
     cfg.migrate_and_normalize();
     Ok(cfg)
 }
 
-pub fn load_or_create_config() -> (AppConfig, PathBuf) {
+/// In-process content hash (never persisted). Used by the config watcher to
+/// tell its own writes apart from external edits.
+pub fn hash_config_content(content: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Load the config, creating defaults on first run. Returns a startup
+/// warning when an existing file had to be backed up and discarded, so the
+/// caller can surface it (release builds have no visible stderr), plus the
+/// content hash of the bytes this process last wrote or loaded (`None` when
+/// unknown, e.g. a corrupt file could not be backed up) so the caller can
+/// seed the watcher's own-write detection without re-reading the file.
+pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u64>) {
     let path = config_path();
     if path.exists() {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
+                let raw_hash = hash_config_content(&raw);
                 if cfg.migrate_and_normalize() {
-                    let _ = save_config(&cfg, &path);
+                    if let Ok(saved_hash) = save_config(&cfg, &path) {
+                        return (cfg, path, None, Some(saved_hash));
+                    }
                 }
-                return (cfg, path);
+                return (cfg, path, None, Some(raw_hash));
             }
         }
 
         // The file exists but is unreadable or fails to parse. Never write over
         // user data (launchers, layout, window placement): preserve the original
-        // as a .bak, then fall back to defaults. Without this, a single typo in
-        // config.toml would silently wipe the user's config on startup.
-        let backup = path.with_extension("toml.bak");
-        match fs::rename(&path, &backup) {
-            Ok(()) => eprintln!(
-                "config.toml is unreadable; backed up to {} and starting with defaults",
+        // as a timestamped .bak, then fall back to defaults. Without this, a
+        // single typo in config.toml would silently wipe the user's config.
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let mut backup = path.with_extension(format!("toml.bak-{stamp}"));
+        let mut suffix = 2;
+        while backup.exists() {
+            backup = path.with_extension(format!("toml.bak-{stamp}-{suffix}"));
+            suffix += 1;
+        }
+        let warning = match fs::rename(&path, &backup) {
+            Ok(()) => format!(
+                "config.toml was unreadable; backed up to {} and started with defaults",
                 backup.display()
             ),
-            Err(err) => eprintln!(
+            Err(err) => format!(
                 "config.toml is unreadable and could not be backed up ({err}); \
-                 starting with defaults WITHOUT overwriting it"
+                 started with defaults WITHOUT overwriting it"
             ),
+        };
+        crate::app_log::log_line(&warning);
+        let cfg = AppConfig::default();
+        let mut saved_hash = None;
+        if !path.exists() {
+            if let Ok(hash) = save_config(&cfg, &path) {
+                saved_hash = Some(hash);
+            }
         }
+        return (cfg, path, Some(warning), saved_hash);
     }
     let cfg = AppConfig::default();
+    let mut saved_hash = None;
     if !path.exists() {
-        let _ = save_config(&cfg, &path);
+        if let Ok(hash) = save_config(&cfg, &path) {
+            saved_hash = Some(hash);
+        }
     }
-    (cfg, path)
+    (cfg, path, None, saved_hash)
 }
 
-pub fn save_config(cfg: &AppConfig, path: &Path) -> Result<(), String> {
+/// Serialize and atomically replace the config file: write a temp file in
+/// the same directory, sync it, then rename over the target, so a crash
+/// mid-write never truncates the only copy. Returns the content hash (see
+/// `hash_config_content`) of exactly what was written.
+pub fn save_config(cfg: &AppConfig, path: &Path) -> Result<u64, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
     let content =
         toml::to_string_pretty(cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(path, content).map_err(|e| format!("Failed to write config: {e}"))?;
-    Ok(())
+    let hash = hash_config_content(&content);
+    let tmp_path = path.with_extension("toml.tmp");
+    let write_res = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp config: {e}"))?;
+        use std::io::Write;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write temp config: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync temp config: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace config file: {err}"));
+    }
+    Ok(hash)
 }
 
 #[cfg(test)]
@@ -1070,5 +1245,101 @@ card = "#FFFFFF"
         // Round-trip preserves the overrides.
         let reparsed: AppConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(reparsed.theme, cfg.theme);
+    }
+
+    #[test]
+    fn normalize_repairs_nan_transparency_and_bad_window_dims() {
+        let mut cfg = AppConfig {
+            background_transparency: f32::NAN,
+            card_transparency: 2.0,
+            window: WindowPlacement {
+                width: f32::INFINITY,
+                height: -50.0,
+                ..Default::default()
+            },
+            settings_window: SettingsWindowPlacement {
+                width: 1_000_000.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(cfg.migrate_and_normalize());
+        assert_eq!(
+            cfg.background_transparency,
+            default_background_transparency()
+        );
+        assert_eq!(cfg.card_transparency, 1.0);
+        assert_eq!(cfg.window.width, default_width());
+        assert_eq!(cfg.window.height, default_height());
+        assert_eq!(cfg.settings_window.width, MAX_WINDOW_DIMENSION);
+    }
+
+    #[test]
+    fn normalize_dedupes_launcher_ids_and_clamps_interval() {
+        let mk = |id: &str| LauncherItem {
+            id: id.to_string(),
+            label: "x".to_string(),
+            kind: LauncherKind::App,
+            target: "x".to_string(),
+            args: None,
+            badge: None,
+            accent: None,
+        };
+        let mut cfg = AppConfig {
+            telemetry_interval_ms: 10,
+            launchers: vec![mk("dup"), mk("dup"), mk(""), mk("dup-2")],
+            ..Default::default()
+        };
+        assert!(cfg.migrate_and_normalize());
+        let ids: Vec<&str> = cfg.launchers.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["dup", "dup-2", "launcher-3", "dup-2-2"]);
+        assert_eq!(cfg.telemetry_interval_ms, TELEMETRY_INTERVAL_MIN_MS);
+    }
+
+    #[test]
+    fn future_config_version_skips_migration_but_sanitizes_in_memory() {
+        let mut cfg = AppConfig {
+            config_version: CURRENT_CONFIG_VERSION + 1,
+            background_transparency: f32::NAN,
+            window: WindowPlacement {
+                width: f32::INFINITY,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // No change reported (startup must not rewrite a future file) and
+        // the version stays untouched, but non-finite values are repaired.
+        assert!(!cfg.migrate_and_normalize());
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION + 1);
+        assert_eq!(
+            cfg.background_transparency,
+            default_background_transparency()
+        );
+        assert_eq!(cfg.window.width, default_width());
+    }
+
+    #[test]
+    fn save_config_is_atomic_and_returns_content_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "xeneon-cfg-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+        let mut cfg = AppConfig::default();
+        let hash1 = save_config(&cfg, &path).expect("first save");
+        cfg.clock_format = ClockFormat::H12;
+        let hash2 = save_config(&cfg, &path).expect("second save");
+        assert_ne!(hash1, hash2);
+        let reloaded = load_config_from_path(&path).expect("reload saved config");
+        assert_eq!(reloaded.clock_format, ClockFormat::H12);
+        assert_eq!(
+            hash2,
+            hash_config_content(&fs::read_to_string(&path).expect("read back"))
+        );
+        assert!(!path.with_extension("toml.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

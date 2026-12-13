@@ -46,6 +46,11 @@ impl PdhGpuQuery {
 
     fn sample(&self) -> Option<f32> {
         unsafe {
+            // SAFETY (both casts): `self.query`/`self.counter` hold the raw
+            // handles returned by `PdhOpenQueryW`/`PdhAddEnglishCounterW` in
+            // `new`, stored as `isize` because the PDH handle types are raw
+            // pointers. They stay valid until `Drop` closes the query, and
+            // the owning collector is only ever sampled under a Mutex.
             let query = PDH_HQUERY(self.query as *mut core::ffi::c_void);
             let counter = PDH_HCOUNTER(self.counter as *mut core::ffi::c_void);
 
@@ -129,6 +134,9 @@ impl Drop for PdhGpuQuery {
 pub struct TelemetryCollector {
     system: System,
     pdh: Option<PdhGpuQuery>,
+    /// Samples since PDH init last failed; drives lazy re-init so a
+    /// transient failure at startup does not disable GPU stats forever.
+    pdh_retry_counter: u32,
 }
 
 impl TelemetryCollector {
@@ -136,10 +144,23 @@ impl TelemetryCollector {
         let mut system = System::new();
         system.refresh_cpu_usage();
         let pdh = PdhGpuQuery::new();
-        Self { system, pdh }
+        Self {
+            system,
+            pdh,
+            pdh_retry_counter: 0,
+        }
     }
 
     pub fn sample(&mut self) -> TelemetrySnapshot {
+        // If PDH failed at startup (counter unavailable yet), retry every
+        // dozen samples instead of reporting GPU unavailable forever.
+        if self.pdh.is_none() {
+            self.pdh_retry_counter += 1;
+            if self.pdh_retry_counter >= 12 {
+                self.pdh_retry_counter = 0;
+                self.pdh = PdhGpuQuery::new();
+            }
+        }
         self.system.refresh_cpu_usage();
         let cpu_percent = self.system.global_cpu_usage();
         let cpu_percent = if cpu_percent.is_finite() {

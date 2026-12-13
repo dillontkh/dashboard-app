@@ -3,18 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
     IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows_core::GUID;
 
+use super::com::ComGuard;
 use crate::types::{VISUALIZER_BAND_COUNT, VisualizerSnapshot};
 
 const FFT_SIZE: usize = 2048;
@@ -246,24 +243,19 @@ impl SpectrumAnalyzer {
 
         let mut smoothed_targets = target_bands;
         if input_active {
-            for i in 0..VISUALIZER_BAND_COUNT {
-                let left = if i > 0 {
-                    target_bands[i - 1]
-                } else {
-                    target_bands[i]
-                };
+            for (i, &center) in target_bands.iter().enumerate() {
+                let left = if i > 0 { target_bands[i - 1] } else { center };
                 let right = if i + 1 < VISUALIZER_BAND_COUNT {
                     target_bands[i + 1]
                 } else {
-                    target_bands[i]
+                    center
                 };
-                smoothed_targets[i] = left * 0.20 + target_bands[i] * 0.60 + right * 0.20;
+                smoothed_targets[i] = left * 0.20 + center * 0.60 + right * 0.20;
             }
         }
 
         let mut any_visible = false;
-        for i in 0..VISUALIZER_BAND_COUNT {
-            let target = smoothed_targets[i];
+        for (i, &target) in smoothed_targets.iter().enumerate() {
             let rate = if target > self.bands[i] { 0.38 } else { 0.18 };
             let current = self.bands[i] + (target - self.bands[i]) * rate;
             self.bands[i] = if current < 0.002 { 0.0 } else { current };
@@ -291,39 +283,6 @@ impl SpectrumAnalyzer {
     }
 }
 
-struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    fn new() -> Result<Self, String> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_ok() {
-                Ok(Self {
-                    should_uninit: true,
-                })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self {
-                    should_uninit: false,
-                })
-            } else {
-                Err(format!("CoInitializeEx failed: {hr:?}"))
-            }
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
 fn default_render_endpoint_and_id(enumerator: &IMMDeviceEnumerator) -> Option<(IMMDevice, String)> {
     unsafe {
         let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
@@ -343,6 +302,10 @@ fn current_default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String>
     default_render_endpoint_and_id(enumerator).map(|(_, id)| id)
 }
 
+// SAFETY (caller): `fmt_ptr` must point to a valid `WAVEFORMATEX` (from
+// `IAudioClient::GetMixFormat`, CoTaskMem-owned by the caller, who frees it
+// after `Initialize`). The extensible read is additionally gated on
+// `cbSize >= 22` below.
 unsafe fn parse_wave_format(fmt_ptr: *const WAVEFORMATEX) -> Option<AudioSampleFormat> {
     if fmt_ptr.is_null() {
         return None;
@@ -618,11 +581,9 @@ pub fn run_loopback_capture_loop(
 
         // When audio pauses cleanly, Windows often stops delivering packets altogether;
         // feed silence matching ~1 frame so the spectrum smoothly decays to rest instead of freezing.
-        if !packets_drained || frames_this_tick == 0 {
-            if !analyzer.is_resting() {
-                let silent_frames = ((sample_rate as usize) / 30).max(512);
-                analyzer.push_silence(silent_frames);
-            }
+        if (!packets_drained || frames_this_tick == 0) && !analyzer.is_resting() {
+            let silent_frames = ((sample_rate as usize) / 30).max(512);
+            analyzer.push_silence(silent_frames);
         }
 
         if analyzer.is_resting() {

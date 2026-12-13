@@ -8,11 +8,11 @@ use crate::theme::{self, AppPalette};
 use crate::ui::UiMessage;
 use crate::ui::icons;
 
-fn launcher_list_item<'a>(
-    item: &'a LauncherItem,
+fn launcher_list_item(
+    item: &LauncherItem,
     scale: f32,
     palette: AppPalette,
-) -> Element<'a, UiMessage> {
+) -> Element<'_, UiMessage> {
     let accent_color = item
         .accent
         .as_deref()
@@ -87,7 +87,7 @@ pub fn adaptive_launcher_columns(width: f32) -> usize {
     }
 }
 
-pub fn view<'a>(config: &'a AppConfig, palette: AppPalette) -> Element<'a, UiMessage> {
+pub fn view(config: &AppConfig, palette: AppPalette) -> Element<'_, UiMessage> {
     responsive(move |size| {
         let w = size.width.max(200.0);
         let h = size.height.max(120.0);
@@ -98,7 +98,7 @@ pub fn view<'a>(config: &'a AppConfig, palette: AppPalette) -> Element<'a, UiMes
         let show_header = h >= 180.0;
         let header_size = (17.0 * scale).round().clamp(11.0, 22.0);
 
-        let list_body: Element<'a, UiMessage> = if config.launchers.is_empty() {
+        let list_body: Element<'_, UiMessage> = if config.launchers.is_empty() {
             container(
                 text("No Launchers Configured")
                     .size((22.0 * scale).round().max(14.0))

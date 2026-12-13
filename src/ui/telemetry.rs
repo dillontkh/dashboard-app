@@ -35,6 +35,7 @@ struct DualGaugeProgram<'a> {
     palette: AppPalette,
 }
 
+#[allow(clippy::too_many_arguments)] // canvas helper: frame+geometry+palette would be a struct
 fn draw_single_gauge(
     frame: &mut canvas::Frame,
     origin: Point,
@@ -147,7 +148,7 @@ fn draw_single_gauge(
     });
 }
 
-impl<'a, Message> canvas::Program<Message, Theme, Renderer> for DualGaugeProgram<'a> {
+impl<Message> canvas::Program<Message, Theme, Renderer> for DualGaugeProgram<'_> {
     type State = ();
 
     fn draw(

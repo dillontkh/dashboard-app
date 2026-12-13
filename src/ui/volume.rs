@@ -184,6 +184,24 @@ impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
                 }
                 _ => {}
             },
+            // Alt-Tab mid-drag: the release will never arrive, so end the
+            // drag here exactly like a release (publishes VolumeDragEnded,
+            // which re-syncs the interaction timestamp in the app).
+            Event::Window(iced::window::Event::Unfocused) => {
+                let mut ended = false;
+                if state.dragging_mouse {
+                    state.dragging_mouse = false;
+                    ended = true;
+                }
+                if state.active_finger.is_some() {
+                    state.active_finger = None;
+                    ended = true;
+                }
+                if ended {
+                    shell.publish(UiMessage::VolumeDragEnded);
+                    return iced::event::Status::Captured;
+                }
+            }
             _ => {}
         }
 
@@ -287,7 +305,7 @@ impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
     }
 }
 
-impl<'a> From<VolumeSliderWidget> for Element<'a, UiMessage> {
+impl From<VolumeSliderWidget> for Element<'_, UiMessage> {
     fn from(widget: VolumeSliderWidget) -> Self {
         Element::new(widget)
     }
@@ -401,7 +419,7 @@ fn output_device_section<'a>(
     }
 }
 
-pub fn view<'a>(audio: &'a AudioState, palette: AppPalette) -> Element<'a, UiMessage> {
+pub fn view(audio: &AudioState, palette: AppPalette) -> Element<'_, UiMessage> {
     responsive(move |size| {
         let w = size.width.max(200.0);
         let h = size.height.max(140.0);
@@ -434,7 +452,7 @@ pub fn view<'a>(audio: &'a AudioState, palette: AppPalette) -> Element<'a, UiMes
         .style(theme::icon_ghost_button_style(palette))
         .on_press(UiMessage::ToggleMute);
 
-        let slider_canvas: Element<'a, UiMessage> = Element::from(VolumeSliderWidget {
+        let slider_canvas: Element<'_, UiMessage> = Element::from(VolumeSliderWidget {
             volume: audio.master_volume,
             is_muted: audio.is_muted,
             scale,

@@ -12,8 +12,8 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::Notify;
 
 use crate::config::{
-    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, ThemeMode,
-    load_config_from_path, save_config,
+    AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, TELEMETRY_INTERVAL_MAX_MS,
+    TELEMETRY_INTERVAL_MIN_MS, ThemeMode, parse_config_str, save_config,
 };
 use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
@@ -26,11 +26,14 @@ use crate::win::audio::{AudioController, AudioWatchEvent};
 use crate::win::telemetry::TelemetryCollector;
 use crate::win::tray::TrayManager;
 
-const SELF_SAVE_IGNORE_WINDOW: Duration = Duration::from_millis(600);
 const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
 const VOLUME_POLL_SUPPRESS_WINDOW: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "messages are transient owned values; boxing Ui would churn every match site for no measurable gain"
+)]
 pub enum Message {
     Ui(UiMessage),
     ClockTick(DateTime<Local>),
@@ -54,7 +57,11 @@ pub struct DashboardApp {
     draft_config: AppConfig,
     config_path: PathBuf,
     config_path_str: String,
-    last_self_save: Option<Instant>,
+    /// Content hash of the config bytes this process last wrote (or loaded),
+    /// so the file watcher can tell its own writes from external edits.
+    last_saved_hash: Option<u64>,
+    /// Last placement-save error already bannered/logged (transition throttle).
+    last_placement_error: Option<String>,
     pending_placement_save: Option<Instant>,
     last_volume_interaction: Option<Instant>,
     telemetry_collector: Arc<Mutex<TelemetryCollector>>,
@@ -147,7 +154,12 @@ fn iced_mode_for_display_mode(mode: DisplayMode) -> window::Mode {
 }
 
 impl DashboardApp {
-    pub fn new(mut config: AppConfig, config_path: PathBuf) -> (Self, Task<Message>) {
+    pub fn new(
+        mut config: AppConfig,
+        config_path: PathBuf,
+        startup_warning: Option<String>,
+        last_saved_hash: Option<u64>,
+    ) -> (Self, Task<Message>) {
         let startup_enabled = win::window_ctrl::is_startup_enabled();
         config.launch_at_startup = startup_enabled;
         config.layout.normalize();
@@ -177,12 +189,19 @@ impl DashboardApp {
             Err(err) => (None, Some(format!("Tray unavailable: {err}"))),
         };
 
+        let status_banner = match (startup_warning, tray_warning) {
+            (Some(startup), Some(tray)) => Some(format!("{startup} {tray}")),
+            (Some(startup), None) => Some(startup),
+            (None, tray) => tray,
+        };
+
         let app = Self {
             config,
             draft_config,
             config_path_str: config_path.to_string_lossy().into_owned(),
             config_path,
-            last_self_save: None,
+            last_saved_hash,
+            last_placement_error: None,
             pending_placement_save: None,
             last_volume_interaction: None,
             telemetry_collector: Arc::new(Mutex::new(TelemetryCollector::new())),
@@ -211,14 +230,15 @@ impl DashboardApp {
             color_hex_input: None,
             color_section_bounds: Arc::new(Mutex::new(None)),
             color_scroll: None,
-            status_banner: tray_warning,
+            status_banner,
             now: Local::now(),
         };
 
+        // No initial audio fetch task: `audio_watch_stream` fetches the
+        // initial state itself before subscribing to events.
         let initial_tasks = Task::batch([
             open_dashboard_task.map(|_| Message::WindowOpened),
             app.spawn_initial_telemetry(),
-            app.spawn_initial_audio(),
         ]);
 
         // Sync the picker to the effective accent color (needs draft_config,
@@ -295,7 +315,10 @@ impl DashboardApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let telemetry_ms = self.draft_config.telemetry_interval_ms.clamp(250, 60_000);
+        let telemetry_ms = self
+            .draft_config
+            .telemetry_interval_ms
+            .clamp(TELEMETRY_INTERVAL_MIN_MS, TELEMETRY_INTERVAL_MAX_MS);
 
         let mut subs = vec![
             Subscription::run(clock_minute_stream),
@@ -412,10 +435,7 @@ impl DashboardApp {
             }
 
             Message::ConfigFileChanged => {
-                if should_ignore_watcher_event(self.last_self_save, Instant::now()) {
-                    return Task::none();
-                }
-                self.reload_config_from_disk("Reloaded config.toml from disk")
+                self.reload_config_from_disk("Reloaded config.toml from disk", false)
             }
 
             Message::CommandCompleted(result) => {
@@ -448,7 +468,9 @@ impl DashboardApp {
                 Task::none()
             }
 
-            UiMessage::ReloadConfig => self.reload_config_from_disk("Config reloaded from disk"),
+            UiMessage::ReloadConfig => {
+                self.reload_config_from_disk("Config reloaded from disk", true)
+            }
 
             UiMessage::VolumeChanged(level) => {
                 let clamped = level.clamp(0.0, 1.0);
@@ -691,7 +713,8 @@ impl DashboardApp {
                 self.interval_input = raw.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
                 if let Ok(parsed) = self.interval_input.parse::<u64>() {
                     if parsed >= 250 {
-                        self.draft_config.telemetry_interval_ms = parsed.clamp(250, 60_000);
+                        self.draft_config.telemetry_interval_ms =
+                            parsed.clamp(TELEMETRY_INTERVAL_MIN_MS, TELEMETRY_INTERVAL_MAX_MS);
                     }
                 }
                 self.status_banner = None;
@@ -803,10 +826,9 @@ impl DashboardApp {
                 Task::none()
             }
 
-            UiMessage::RevertSettings => {
-                self.revert_draft();
-                frosted_glass_task(self.dashboard_id, &self.config)
-            }
+            UiMessage::RevertSettings => self
+                .revert_draft()
+                .chain(frosted_glass_task(self.dashboard_id, &self.config)),
 
             UiMessage::SaveSettings => {
                 self.save_settings();
@@ -929,7 +951,7 @@ impl DashboardApp {
                     tasks.push(self.apply_display_mode(mode));
                 }
                 TrayCommand::ReloadConfig => {
-                    tasks.push(self.reload_config_from_disk("Config reloaded from tray"));
+                    tasks.push(self.reload_config_from_disk("Config reloaded from tray", true));
                 }
                 TrayCommand::Quit => {
                     if self.pending_placement_save.take().is_some() {
@@ -1072,57 +1094,91 @@ impl DashboardApp {
         )
     }
 
-    fn spawn_initial_audio(&self) -> Task<Message> {
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(win::audio::get_audio_state)
-                    .await
-                    .unwrap_or_default()
-            },
-            Message::AudioUpdated,
-        )
-    }
-
-    fn reload_config_from_disk(&mut self, success_banner: &str) -> Task<Message> {
-        match apply_reload_from_disk(
+    /// Reload config from disk, reading the file bytes exactly once.
+    ///
+    /// `force` is for explicit user reloads (settings button, tray menu):
+    /// they discard unsaved draft edits deliberately. The watcher path
+    /// passes `force = false` and is governed by `reload_decision` — our
+    /// own writes (hash match) are ignored, and a dirty draft is never
+    /// clobbered by an external edit.
+    fn reload_config_from_disk(&mut self, success_banner: &str, force: bool) -> Task<Message> {
+        let raw = match std::fs::read_to_string(&self.config_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                crate::app_log::log_line(&format!(
+                    "config reload: could not read {}: {err}",
+                    self.config_path.display()
+                ));
+                self.status_banner = Some(format!("Could not read config: {err}"));
+                return Task::none();
+            }
+        };
+        let disk_hash = crate::config::hash_config_content(&raw);
+        let dirty = has_unsaved_settings(&self.config, &self.draft_config, &self.interval_input);
+        match reload_decision(self.last_saved_hash, disk_hash, dirty, force) {
+            ReloadDecision::IgnoreUnchanged => return Task::none(),
+            ReloadDecision::IgnoreDirty => {
+                // Deliberately do NOT record `disk_hash`: the external edit
+                // is deferred, not handled. `revert_draft` re-runs this
+                // check once the draft is clean and picks the edit up then.
+                self.status_banner = Some(
+                    "config.toml changed on disk, but you have unsaved settings edits — \
+                     Save, Revert, or Reload to load the on-disk version"
+                        .to_string(),
+                );
+                return Task::none();
+            }
+            ReloadDecision::Reload => {}
+        }
+        // Record the hash before parsing: a partially-written external file
+        // that fails to parse must not re-banner on every watcher burst;
+        // the completed write has a different hash and reloads then.
+        self.last_saved_hash = Some(disk_hash);
+        let loaded = match parse_config_str(&raw, &self.config_path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                crate::app_log::log_line(&format!("config reload rejected: {err}"));
+                self.status_banner = Some(err);
+                return Task::none();
+            }
+        };
+        let new_mode = apply_reload_from_disk(
             &mut self.config,
             &mut self.draft_config,
-            &self.config_path,
+            loaded,
             win::window_ctrl::is_startup_enabled(),
-        ) {
-            Ok(new_mode) => {
-                self.interval_input = self.config.telemetry_interval_ms.to_string();
-                self.telemetry_caches.clear();
-                self.status_banner = Some(success_banner.to_string());
-                // The color overrides may have changed on disk: re-read the
-                // picker (and its hex box) from the reloaded draft.
-                self.sync_color_picker();
-                let frosted = frosted_glass_task(self.dashboard_id, &self.config);
-                if self.display_mode != new_mode {
-                    self.display_mode = new_mode;
-                    if let Some(tray) = &self.tray {
-                        tray.update_display_mode(new_mode);
-                    }
-                    let iced_mode = iced_mode_for_display_mode(new_mode);
-                    return window::change_mode(self.dashboard_id, iced_mode)
-                        .chain(sync_window_task(self.dashboard_id, new_mode))
-                        .chain(frosted);
-                }
-                return frosted;
+        );
+        self.interval_input = self.config.telemetry_interval_ms.to_string();
+        self.telemetry_caches.clear();
+        self.status_banner = Some(success_banner.to_string());
+        // The color overrides may have changed on disk: re-read the
+        // picker (and its hex box) from the reloaded draft.
+        self.sync_color_picker();
+        let frosted = frosted_glass_task(self.dashboard_id, &self.config);
+        if self.display_mode != new_mode {
+            self.display_mode = new_mode;
+            if let Some(tray) = &self.tray {
+                tray.update_display_mode(new_mode);
             }
-            Err(err) => {
-                self.status_banner = Some(err);
-            }
+            let iced_mode = iced_mode_for_display_mode(new_mode);
+            return window::change_mode(self.dashboard_id, iced_mode)
+                .chain(sync_window_task(self.dashboard_id, new_mode))
+                .chain(frosted);
         }
-        Task::none()
+        frosted
     }
 
-    fn revert_draft(&mut self) {
+    fn revert_draft(&mut self) -> Task<Message> {
         self.draft_config = self.config.clone();
         self.interval_input = self.config.telemetry_interval_ms.to_string();
         self.telemetry_caches.clear();
         self.sync_color_picker();
         self.status_banner = Some("Reverted unsaved changes".to_string());
+        // An external edit may have been deferred by the watcher while the
+        // draft was dirty (`IgnoreDirty`); now that the draft is clean,
+        // re-check the disk so that edit is picked up instead of dropped.
+        // On the unchanged path this is a no-op and the banner above stands.
+        self.reload_config_from_disk("Reloaded config.toml from disk", false)
     }
 
     fn save_settings(&mut self) {
@@ -1133,7 +1189,8 @@ impl DashboardApp {
             .interval_input
             .parse::<u64>()
             .unwrap_or(self.draft_config.telemetry_interval_ms);
-        let clamped_interval = parsed_interval.clamp(250, 60_000);
+        let clamped_interval =
+            parsed_interval.clamp(TELEMETRY_INTERVAL_MIN_MS, TELEMETRY_INTERVAL_MAX_MS);
         self.draft_config.telemetry_interval_ms = clamped_interval;
         self.interval_input = clamped_interval.to_string();
 
@@ -1165,25 +1222,40 @@ impl DashboardApp {
         let save_res = save_config(&self.draft_config, &self.config_path);
 
         match (startup_res, save_res) {
-            (Ok(()), Ok(())) => {
-                self.last_self_save = Some(Instant::now());
+            (Ok(()), Ok(hash)) => {
+                self.last_saved_hash = Some(hash);
                 self.config = self.draft_config.clone();
+                self.telemetry_caches.clear();
                 self.status_banner = Some("Settings saved".to_string());
             }
-            (Err(startup_err), Ok(())) => {
-                self.last_self_save = Some(Instant::now());
+            (Err(startup_err), Ok(hash)) => {
+                self.last_saved_hash = Some(hash);
                 self.config = self.draft_config.clone();
+                self.telemetry_caches.clear();
                 self.status_banner = Some(format!("Saved, startup warning: {startup_err}"));
             }
             (_, Err(save_err)) => {
+                crate::app_log::log_line(&format!("settings save failed: {save_err}"));
                 self.status_banner = Some(save_err);
             }
         }
     }
 
     fn save_window_placement_to_disk(&mut self) {
-        if save_config(&self.config, &self.config_path).is_ok() {
-            self.last_self_save = Some(Instant::now());
+        match save_config(&self.config, &self.config_path) {
+            Ok(hash) => {
+                self.last_saved_hash = Some(hash);
+                self.last_placement_error = None;
+            }
+            Err(err) => {
+                // Placement saves fire on every move/resize burst: surface and
+                // log each distinct failure once, not per attempt.
+                if self.last_placement_error.as_deref() != Some(err.as_str()) {
+                    crate::app_log::log_line(&format!("placement save failed: {err}"));
+                    self.status_banner = Some(err.clone());
+                    self.last_placement_error = Some(err);
+                }
+            }
         }
     }
 }
@@ -1241,25 +1313,46 @@ fn next_launcher_id(launchers: &[LauncherItem]) -> String {
     }
 }
 
-fn should_ignore_watcher_event(last_self_save: Option<Instant>, now: Instant) -> bool {
-    last_self_save
-        .map(|saved| now.saturating_duration_since(saved) < SELF_SAVE_IGNORE_WINDOW)
-        .unwrap_or(false)
+/// What a config-file change should do, decided by content hash (exact)
+/// rather than by elapsed time since our last save (racy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadDecision {
+    /// Bytes match what we last wrote/loaded: this event is our own save.
+    IgnoreUnchanged,
+    /// External edit, but unsaved draft edits would be clobbered: skip.
+    IgnoreDirty,
+    Reload,
+}
+
+fn reload_decision(
+    stored_hash: Option<u64>,
+    disk_hash: u64,
+    dirty_draft: bool,
+    force: bool,
+) -> ReloadDecision {
+    if force {
+        return ReloadDecision::Reload;
+    }
+    if stored_hash == Some(disk_hash) {
+        return ReloadDecision::IgnoreUnchanged;
+    }
+    if dirty_draft {
+        return ReloadDecision::IgnoreDirty;
+    }
+    ReloadDecision::Reload
 }
 
 fn apply_reload_from_disk(
     config: &mut AppConfig,
     draft_config: &mut AppConfig,
-    config_path: &Path,
+    mut loaded: AppConfig,
     startup_enabled: bool,
-) -> Result<DisplayMode, String> {
-    let mut loaded = load_config_from_path(config_path)?;
+) -> DisplayMode {
     loaded.launch_at_startup = startup_enabled;
-    loaded.telemetry_interval_ms = loaded.telemetry_interval_ms.clamp(250, 60_000);
     let mode = loaded.window.display_mode;
     *draft_config = loaded.clone();
     *config = loaded;
-    Ok(mode)
+    mode
 }
 
 fn telemetry_display_changed(prev: &TelemetrySnapshot, next: &TelemetrySnapshot) -> bool {
@@ -1395,8 +1488,17 @@ fn telemetry_watch_stream(
 ) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(4, move |mut output| async move {
         let mut last_sent: Option<TelemetrySnapshot> = None;
+        // `interval_at` with the first tick one interval out (matching the
+        // old sleep-first loop; the initial sample comes from
+        // `spawn_initial_telemetry`) and missed ticks skipped, so the
+        // period no longer drifts by the sample duration.
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(interval_ms),
+            Duration::from_millis(interval_ms),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            tick.tick().await;
             let c = Arc::clone(&collector);
             let Ok(next) = tokio::task::spawn_blocking(move || match c.lock() {
                 Ok(mut guard) => guard.sample(),
@@ -1451,16 +1553,20 @@ fn config_watcher_stream(config_path: PathBuf) -> impl iced::futures::Stream<Ite
                 }
             }) {
                 Ok(w) => w,
-                Err(_) => {
+                Err(err) => {
+                    crate::app_log::log_line(&format!(
+                        "config watcher unavailable ({err}); external edits will not reload"
+                    ));
                     std::future::pending::<()>().await;
                     return;
                 }
             };
 
-        if watcher
-            .watch(&watch_dir, RecursiveMode::NonRecursive)
-            .is_err()
-        {
+        if let Err(err) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+            crate::app_log::log_line(&format!(
+                "config watcher could not watch {} ({err}); external edits will not reload",
+                watch_dir.display()
+            ));
             std::future::pending::<()>().await;
             return;
         }
@@ -1496,20 +1602,27 @@ mod tests {
     #[test]
     fn reload_config_syncs_config_and_draft_and_rejects_invalid_toml() {
         let path = unique_temp_config_path("reload");
-        let mut cfg = AppConfig::default();
-        cfg.theme_mode = ThemeMode::Light;
-        cfg.clock_format = ClockFormat::H12;
-        cfg.telemetry_interval_ms = 2000;
-        cfg.window.display_mode = DisplayMode::Fullscreen;
-        cfg.window.fullscreen = true;
+        let cfg = AppConfig {
+            theme_mode: ThemeMode::Light,
+            clock_format: ClockFormat::H12,
+            telemetry_interval_ms: 2000,
+            window: crate::config::WindowPlacement {
+                display_mode: DisplayMode::Fullscreen,
+                fullscreen: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         save_config(&cfg, &path).expect("should write temp config");
 
         let mut active = AppConfig::default();
-        let mut draft = AppConfig::default();
-        draft.telemetry_interval_ms = 500;
+        let mut draft = AppConfig {
+            telemetry_interval_ms: 500,
+            ..Default::default()
+        };
 
-        let mode = apply_reload_from_disk(&mut active, &mut draft, &path, true)
-            .expect("should reload valid config");
+        let loaded = crate::config::load_config_from_path(&path).expect("load written config");
+        let mode = apply_reload_from_disk(&mut active, &mut draft, loaded, true);
 
         assert_eq!(mode, DisplayMode::Fullscreen);
         assert_eq!(active.theme_mode, ThemeMode::Light);
@@ -1519,7 +1632,7 @@ mod tests {
         assert_eq!(active, draft);
 
         fs::write(&path, "not = [valid toml").expect("should write broken toml");
-        let err = apply_reload_from_disk(&mut active, &mut draft, &path, false);
+        let err = crate::config::load_config_from_path(&path);
         assert!(err.is_err());
         assert_eq!(active.clock_format, ClockFormat::H12);
         assert_eq!(draft.telemetry_interval_ms, 2000);
@@ -1553,17 +1666,27 @@ mod tests {
     }
 
     #[test]
-    fn watcher_ignores_events_within_self_save_debounce_window() {
-        let t0 = Instant::now();
-        assert!(should_ignore_watcher_event(
-            Some(t0),
-            t0 + Duration::from_millis(200)
-        ));
-        assert!(!should_ignore_watcher_event(
-            Some(t0),
-            t0 + Duration::from_millis(700)
-        ));
-        assert!(!should_ignore_watcher_event(None, t0));
+    fn reload_decision_ignores_own_writes_and_protects_dirty_drafts() {
+        assert_eq!(
+            reload_decision(Some(7), 7, false, false),
+            ReloadDecision::IgnoreUnchanged
+        );
+        assert_eq!(
+            reload_decision(Some(7), 8, true, false),
+            ReloadDecision::IgnoreDirty
+        );
+        assert_eq!(
+            reload_decision(Some(7), 8, false, false),
+            ReloadDecision::Reload
+        );
+        assert_eq!(
+            reload_decision(None, 8, false, false),
+            ReloadDecision::Reload
+        );
+        assert_eq!(
+            reload_decision(Some(7), 7, true, true),
+            ReloadDecision::Reload
+        );
     }
 
     #[test]

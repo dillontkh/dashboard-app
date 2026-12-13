@@ -93,6 +93,7 @@ pub struct PickerState {
     active_finger: Option<touch::Finger>,
 }
 
+#[derive(Clone)]
 pub struct ColorPickerWidget {
     /// (hue, saturation, value), each 0..=1.
     hsv: (f32, f32, f32),
@@ -378,10 +379,21 @@ impl canvas::Program<UiMessage> for ColorPickerWidget {
     }
 }
 
+impl super::UnfocusReset<PickerState> for ColorPickerWidget {
+    fn reset_on_unfocus(&self, state: &mut PickerState) -> (bool, Option<UiMessage>) {
+        // Release semantics for the picker are silent (value already
+        // published live during the drag): just clear the drag state.
+        let changed = state.dragging.is_some() || state.active_finger.is_some();
+        state.dragging = None;
+        state.active_finger = None;
+        (changed, None)
+    }
+}
+
 impl From<ColorPickerWidget> for Element<'_, UiMessage> {
     fn from(widget: ColorPickerWidget) -> Self {
         Element::new(
-            Canvas::new(widget)
+            super::UnfocusCanvas::new(widget)
                 .width(Length::Fixed(SIZE))
                 .height(Length::Fixed(SIZE)),
         )

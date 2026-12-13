@@ -171,6 +171,23 @@ impl Widget<UiMessage, Theme, Renderer> for TransparencySliderWidget {
                 }
                 _ => {}
             },
+            // Alt-Tab mid-drag: the release will never arrive. Release is
+            // silent for this slider (values publish live), so just clear
+            // the drag flags.
+            Event::Window(iced::window::Event::Unfocused) => {
+                let mut ended = false;
+                if state.dragging_mouse {
+                    state.dragging_mouse = false;
+                    ended = true;
+                }
+                if state.active_finger.is_some() {
+                    state.active_finger = None;
+                    ended = true;
+                }
+                if ended {
+                    return iced::event::Status::Captured;
+                }
+            }
             _ => {}
         }
 
