@@ -364,11 +364,14 @@ impl DashboardApp {
             Message::AudioUpdated(mut audio) => {
                 if audio.playback_devices != self.audio.playback_devices {
                     self.visualizer_device_gen.fetch_add(1, Ordering::Relaxed);
+                    self.audio_ctrl.invalidate_cache();
                 }
                 if let Some(last_vol) = self.last_volume_interaction {
                     if last_vol.elapsed() < VOLUME_POLL_SUPPRESS_WINDOW {
                         audio.master_volume = self.audio.master_volume;
                         audio.is_muted = self.audio.is_muted;
+                    } else {
+                        self.last_volume_interaction = None;
                     }
                 }
                 self.audio = audio;
