@@ -1,8 +1,11 @@
-use crate::config::DisplayMode;
+//! Windows HWND behavior overrides, DWM titlebar/backdrop styling, taskbar visibility, and Startup registry entry.
+
+use super::com::StaGuard;
+use crate::config::{DisplayMode, ThemeMode};
 use crate::types::WindowStatus;
 use raw_window_handle::RawWindowHandle;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -11,7 +14,7 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RPC_E_CHANGED_MODE, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -22,10 +25,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
     ReleaseDC,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -38,13 +38,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, MA_NOACTIVATE, MONITORINFOF_PRIMARY, SC_MINIMIZE, SIZE_MINIMIZED,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("XeneonDashboard");
+const EMPTY_UTF16_NUL_BYTES: u32 = 2;
 
 #[derive(Clone, Copy)]
 struct SubclassEntry {
@@ -58,7 +59,7 @@ struct SubclassEntry {
 static WINDOW_HOOKS: OnceLock<Mutex<HashMap<isize, SubclassEntry>>> = OnceLock::new();
 static DASHBOARD_HWND: AtomicIsize = AtomicIsize::new(0);
 static DASHBOARD_MODE: AtomicU8 = AtomicU8::new(0);
-static FOREGROUND_HOOK_ONCE: OnceLock<()> = OnceLock::new();
+static FOREGROUND_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn mode_to_u8(mode: DisplayMode) -> u8 {
     match mode {
@@ -100,8 +101,13 @@ unsafe extern "system" fn foreground_event_hook(
 }
 
 fn ensure_foreground_hook_installed() {
-    FOREGROUND_HOOK_ONCE.get_or_init(|| unsafe {
-        let _ = SetWinEventHook(
+    if FOREGROUND_HOOK_INSTALLED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `foreground_event_hook` has the `WINEVENTPROC` signature and never unwinds.
+    // `WINEVENT_OUTOFCONTEXT` delivers events to the calling UI message loop.
+    let hook = unsafe {
+        SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             None,
@@ -109,8 +115,13 @@ fn ensure_foreground_hook_installed() {
             0,
             0,
             WINEVENT_OUTOFCONTEXT,
-        );
-    });
+        )
+    };
+    if hook.is_invalid() {
+        crate::app_log::log_line("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed");
+    } else {
+        FOREGROUND_HOOK_INSTALLED.store(true, Ordering::Release);
+    }
 }
 
 fn hooks_map() -> &'static Mutex<HashMap<isize, SubclassEntry>> {
@@ -142,6 +153,7 @@ unsafe extern "system" fn dashboard_wndproc(
         }
 
         if msg == WM_SIZE && wparam.0 as u32 == SIZE_MINIMIZED && !entry.allow_minimize {
+            // SAFETY: `hwnd` is a valid subclassed window handle on the UI thread.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -150,6 +162,7 @@ unsafe extern "system" fn dashboard_wndproc(
 
         // In true Fullscreen mode, keep the dashboard topmost so other windows cannot cover it.
         if msg == WM_WINDOWPOSCHANGING && entry.enforce_topmost && lparam.0 != 0 {
+            // SAFETY: For `WM_WINDOWPOSCHANGING`, Windows passes a valid mutable `WINDOWPOS` pointer in `lparam`.
             unsafe {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_TOPMOST;
@@ -167,17 +180,16 @@ unsafe extern "system" fn dashboard_wndproc(
         }
 
         if entry.orig_wndproc != 0 {
-            // SAFETY: `orig_wndproc` is the raw pointer returned by
-            // `SetWindowLongPtrW(GWLP_WNDPROC)` for this same window, so it is a
-            // valid window procedure with the standard Win32 calling convention.
-            // We transmute the stored `isize` back to `WNDPROC` solely to call
-            // it via `CallWindowProcW` with the identical (hwnd, msg, wparam,
-            // lparam) we received; it is never stored or called otherwise.
-            let orig_proc: WNDPROC = unsafe { std::mem::transmute(entry.orig_wndproc) };
-            return unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
+            // SAFETY: `orig_wndproc` is a valid function pointer returned by
+            // `SetWindowLongPtrW(GWLP_WNDPROC)` for this window; chained exclusively via `CallWindowProcW`.
+            let orig_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                unsafe { std::mem::transmute::<*const (), _>(entry.orig_wndproc as *const ()) };
+            // SAFETY: `hwnd`, `msg`, `wparam`, and `lparam` match the incoming WndProc invocation.
+            return unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) };
         }
     }
 
+    // SAFETY: Fallback when window is no longer tracked or has no prior proc.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -196,6 +208,7 @@ fn utf16_slice_to_string(slice: &[u16]) -> String {
 /// Resolves the friendly monitor model name (e.g. `"XENEON EDGE"`) from Windows DisplayConfig,
 /// falling back to a readable `"Display N"` string if unavailable.
 fn resolve_friendly_monitor_name(gdi_device: &str) -> String {
+    // SAFETY: Windows DisplayConfig buffers are sized from `GetDisplayConfigBufferSizes` before querying.
     unsafe {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
@@ -302,6 +315,7 @@ fn apply_extended_styles(hwnd: HWND, hide_from_taskbar: bool, no_activate: bool)
         .ok()
         .and_then(|map| map.get(&hwnd_key).and_then(|e| e.taskbar_hidden));
 
+    // SAFETY: `hwnd` is a valid window handle owned by this thread.
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let updated = compute_target_ex_style(ex_style, hide_from_taskbar, no_activate);
@@ -360,32 +374,26 @@ fn apply_extended_styles(hwnd: HWND, hide_from_taskbar: bool, no_activate: bool)
 }
 
 fn set_taskbar_tab_visible(hwnd: HWND, visible: bool) -> windows::core::Result<()> {
+    let _sta = StaGuard::acquire()?;
+    // SAFETY: `StaGuard` guarantees COM STA is initialized for this scope and uninitialized on drop
+    // even if `CoCreateInstance` or `HrInit` returns early via `?`.
     unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let should_uninit = hr.is_ok();
-        let res = if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-            let taskbar =
-                CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
-            taskbar.HrInit()?;
-            if visible {
-                if let Ok(taskbar2) = taskbar.cast::<ITaskbarList2>() {
-                    let _ = taskbar2.MarkFullscreenWindow(hwnd, false);
-                }
-                taskbar.AddTab(hwnd)
-            } else {
-                taskbar.DeleteTab(hwnd)
+        let taskbar =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+        taskbar.HrInit()?;
+        if visible {
+            if let Ok(taskbar2) = taskbar.cast::<ITaskbarList2>() {
+                let _ = taskbar2.MarkFullscreenWindow(hwnd, false);
             }
+            taskbar.AddTab(hwnd)
         } else {
-            Err(windows::core::Error::from(hr))
-        };
-        if should_uninit {
-            CoUninitialize();
+            taskbar.DeleteTab(hwnd)
         }
-        res
     }
 }
 
 fn apply_z_order(hwnd: HWND, keep_topmost: bool) {
+    // SAFETY: `hwnd` is a live window handle; `SetWindowPos` runs synchronously on the UI thread.
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let is_topmost = (ex_style & WS_EX_TOPMOST.0 as isize) != 0;
@@ -432,30 +440,39 @@ fn sync_subclass(hwnd: HWND, no_activate: bool, allow_minimize: bool, enforce_to
         return;
     }
 
+    // SAFETY: `GetWindowLongPtrW` reads the existing WNDPROC so it is recorded in `hooks_map()`
+    // BEFORE `SetWindowLongPtrW` installs `dashboard_wndproc`, preventing any re-entrant message
+    // during installation from missing its `orig_wndproc`. The entry is removed on `WM_NCDESTROY`.
     unsafe {
         let current_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if current_proc == hook_ptr {
             return;
         }
 
-        // SAFETY: `hook_ptr` is our own `dashboard_wndproc` (a valid
-        // `extern "system"` fn with the standard WNDPROC signature), and the
-        // previous proc returned here is stored and chained to via
-        // `CallWindowProcW` in `dashboard_wndproc`. Manual subclassing (not
-        // `SetWindowSubclass`) because iced/winit owns window creation; the
-        // entry is removed on `WM_NCDESTROY`.
-        let orig_wndproc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr);
         if let Ok(mut map) = hooks_map().lock() {
             map.insert(
                 hwnd_key,
                 SubclassEntry {
-                    orig_wndproc,
+                    orig_wndproc: current_proc,
                     no_activate,
                     allow_minimize,
                     enforce_topmost,
                     taskbar_hidden: None,
                 },
             );
+        }
+
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr);
+        if prev == 0 {
+            if let Ok(mut map) = hooks_map().lock() {
+                map.remove(&hwnd_key);
+            }
+        } else if prev != current_proc {
+            if let Ok(mut map) = hooks_map().lock() {
+                if let Some(entry) = map.get_mut(&hwnd_key) {
+                    entry.orig_wndproc = prev;
+                }
+            }
         }
     }
 }
@@ -470,6 +487,7 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
         };
     };
 
+    // SAFETY: `hwnd` is valid; `MONITORINFOEXW::monitorInfo.cbSize` is initialized to struct size.
     let (is_secondary_monitor, gdi_device) = unsafe {
         let hmonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFOEXW::default();
@@ -518,16 +536,22 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
 }
 
 fn is_desktop_shell_window(hwnd: HWND) -> bool {
+    const WORKER_W: PCWSTR = w!("WorkerW");
+    const PROGMAN: PCWSTR = w!("Progman");
     if hwnd.0.is_null() {
         return false;
     }
     let mut class_buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    if len <= 0 {
-        return false;
+    // SAFETY: `GetClassNameW` writes at most `class_buf.len()` UTF-16 code units and returns
+    // the count written (excluding NUL). `WORKER_W` and `PROGMAN` are static NUL-terminated constants.
+    unsafe {
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len <= 0 {
+            return false;
+        }
+        let slice = &class_buf[..len as usize];
+        slice == WORKER_W.as_wide() || slice == PROGMAN.as_wide()
     }
-    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-    class_name == "WorkerW" || class_name == "Progman"
 }
 
 fn maintain_hwnd_display_mode(hwnd: HWND, mode: DisplayMode) {
@@ -535,6 +559,7 @@ fn maintain_hwnd_display_mode(hwnd: HWND, mode: DisplayMode) {
         return;
     }
 
+    // SAFETY: `hwnd` is a live window handle tracked by `DASHBOARD_HWND`.
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -576,36 +601,71 @@ pub fn maintain_display_mode(raw_handle: RawWindowHandle, mode: DisplayMode) {
     maintain_hwnd_display_mode(hwnd, mode);
 }
 
+/// Applies `DWMWA_USE_IMMERSIVE_DARK_MODE` to `hwnd`.
+///
+/// Pre-19041 Windows 10 builds return `E_INVALIDARG` for attribute `20`, which is harmlessly ignored.
+fn apply_immersive_dark_mode(hwnd: HWND, mode: ThemeMode) {
+    let dark_mode = BOOL::from(mode == ThemeMode::Dark);
+    // SAFETY: `dark_mode` is a live stack `BOOL` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`'s 4-byte size.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark_mode).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
 /// Configures the window for the "frosted glass" look: the window itself stays
 /// fully transparent (winit's DWM blur-behind empty region enables per-pixel
 /// alpha without blur), gaps paint nothing, and widget cards are translucent in
 /// the UI layer. No DWM blur/backdrop is used — the desktop shows through
 /// sharply. This function just ensures no backdrop material is active and keeps
 /// the titlebar in sync with the theme.
-pub fn set_frosted_glass(raw_handle: RawWindowHandle, enabled: bool, dark_theme: bool) {
+pub fn set_frosted_glass(raw_handle: RawWindowHandle, enabled: bool, mode: ThemeMode) {
     let Some(hwnd) = hwnd_from_raw(raw_handle) else {
         return;
     };
 
+    // SAFETY: `hwnd` is valid on this UI thread and `none` outlives `DwmSetWindowAttribute`.
     unsafe {
         // No blur, no system backdrop — pure per-pixel transparency.
         let none = DWMSBT_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
-            &none as *const _ as *const core::ffi::c_void,
+            std::ptr::from_ref(&none).cast(),
             std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
+    }
+    if enabled {
+        apply_immersive_dark_mode(hwnd, mode);
+    }
+}
 
-        if enabled {
-            // Keep the window frame (titlebar) in sync with the theme.
-            let dark_mode: i32 = if dark_theme { 1 } else { 0 };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_mode as *const i32 as *const core::ffi::c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
+/// Syncs the Settings window's native Windows titlebar with Dark or Light mode
+/// and forces a non-client frame repaint so changes apply immediately.
+pub fn sync_settings_titlebar(raw_handle: RawWindowHandle, mode: ThemeMode) {
+    let Some(hwnd) = hwnd_from_raw(raw_handle) else {
+        return;
+    };
+
+    apply_immersive_dark_mode(hwnd, mode);
+    // SAFETY: `hwnd` belongs to the Settings window on the UI thread.
+    unsafe {
+        if let Err(err) = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) {
+            crate::app_log::log_line(&format!(
+                "sync_settings_titlebar SetWindowPos failed: {err}"
+            ));
         }
     }
 }
@@ -613,6 +673,7 @@ pub fn set_frosted_glass(raw_handle: RawWindowHandle, enabled: bool, dark_theme:
 /// Computes a centered logical `(x, y)` position on the primary Windows monitor
 /// for a window of logical `width x height`.
 pub fn primary_monitor_centered_position(width: f32, height: f32) -> Option<(f32, f32)> {
+    // SAFETY: Queries read-only primary monitor work area and screen DPI, releasing `hdc` if non-null.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -646,6 +707,7 @@ pub fn primary_monitor_centered_position(width: f32, height: f32) -> Option<(f32
 }
 
 pub fn is_startup_enabled() -> bool {
+    // SAFETY: Opens HKCU Run read-only and always closes `hkey` before returning.
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey)
@@ -666,27 +728,24 @@ pub fn is_startup_enabled() -> bool {
         );
         let _ = RegCloseKey(hkey);
 
-        status == ERROR_SUCCESS && data_len > 2
+        status == ERROR_SUCCESS && data_type == REG_SZ && data_len > EMPTY_UTF16_NUL_BYTES
     }
 }
 
 pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
-    unsafe {
-        if enabled {
-            let exe_path = std::env::current_exe()
-                .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
-            let quoted = format!("\"{}\"", exe_path.display());
-            let mut wide: Vec<u16> = quoted.encode_utf16().collect();
-            wide.push(0);
-            // SAFETY: `wide` is a live, NUL-terminated UTF-16 buffer owned by
-            // this scope for the whole `RegSetValueExW` call below; the byte
-            // slice is exactly its backing store (no padding/alignment games:
-            // REG_SZ expects the raw UTF-16 bytes including the terminator).
-            let byte_slice = std::slice::from_raw_parts(
-                wide.as_ptr() as *const u8,
-                wide.len() * std::mem::size_of::<u16>(),
-            );
+    if enabled {
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+        let quoted = format!("\"{}\"", exe_path.display());
+        let byte_slice: Vec<u8> = quoted
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
 
+        // SAFETY: Opens/creates HKCU Run and writes a NUL-terminated UTF-16 `REG_SZ` byte slice,
+        // closing `hkey` immediately afterwards.
+        unsafe {
             let mut hkey = HKEY::default();
             let create_status = RegCreateKeyW(HKEY_CURRENT_USER, RUN_SUBKEY, &mut hkey);
             if create_status != ERROR_SUCCESS {
@@ -696,7 +755,7 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
             }
 
             let set_status =
-                RegSetValueExW(hkey, RUN_VALUE_NAME, Some(0), REG_SZ, Some(byte_slice));
+                RegSetValueExW(hkey, RUN_VALUE_NAME, Some(0), REG_SZ, Some(&byte_slice));
             let _ = RegCloseKey(hkey);
 
             if set_status != ERROR_SUCCESS {
@@ -704,8 +763,11 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
                     "Failed to write startup registry value: {set_status:?}"
                 ));
             }
-            Ok(())
-        } else {
+        }
+        Ok(())
+    } else {
+        // SAFETY: Opens HKCU Run with `KEY_SET_VALUE`, deletes our value if present, and closes `hkey`.
+        unsafe {
             let mut hkey = HKEY::default();
             let open_status = RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -785,6 +847,7 @@ mod tests {
     struct TempHwnd(HWND);
     impl Drop for TempHwnd {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is a test window created on this thread and destroyed at most once here.
             unsafe {
                 let _ = DestroyWindow(self.0);
             }
@@ -793,6 +856,7 @@ mod tests {
 
     #[test]
     fn real_hwnd_fullscreen_to_windowed_restores_taskbar_state_and_ex_styles() {
+        // SAFETY: Standard Win32 `STATIC` class window created and destroyed cleanly on this test thread.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_APPWINDOW,
@@ -820,6 +884,7 @@ mod tests {
         // 1. Initial Windowed sync
         sync_subclass(hwnd, false, true, false);
         apply_extended_styles(hwnd, false, false);
+        // SAFETY: `hwnd` is alive for the duration of `_guard`.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             assert_ne!(ex & app, 0);
@@ -838,6 +903,7 @@ mod tests {
         // 2. Enter Fullscreen on secondary monitor
         sync_subclass(hwnd, true, false, true);
         apply_extended_styles(hwnd, true, true);
+        // SAFETY: `hwnd` is alive for the duration of `_guard`.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             assert_eq!(ex & app, 0);
@@ -856,6 +922,7 @@ mod tests {
 
         // 3. Simulate winit::set_fullscreen(None) resetting GWL_EXSTYLE to WS_EX_APPWINDOW
         // before sync_window_behavior runs!
+        // SAFETY: `hwnd` is alive for the duration of `_guard`.
         unsafe {
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current & !tool) | app);
@@ -864,6 +931,7 @@ mod tests {
         // 4. Return to Windowed: must still detect transition and restore taskbar_hidden = Some(false)
         sync_subclass(hwnd, false, true, false);
         apply_extended_styles(hwnd, false, false);
+        // SAFETY: `hwnd` is alive for the duration of `_guard`.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             assert_ne!(ex & app, 0);

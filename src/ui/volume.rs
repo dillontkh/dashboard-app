@@ -1,21 +1,13 @@
-use iced::advanced::layout::{self, Layout};
-use iced::advanced::renderer::{self, Quad};
-use iced::advanced::widget::{Tree, tree};
-use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::{Border, Radius};
-use iced::mouse;
-use iced::touch;
 use iced::widget::{Space, button, column, container, responsive, row, text};
-use iced::{
-    Background, Color, Element, Event, Length, Point, Rectangle, Renderer, Shadow, Size, Theme,
-    Vector,
-};
+use iced::{Color, Element, Length, Shadow, Vector};
 
 use crate::theme::{self, AppPalette};
 use crate::types::{AudioDevice, AudioState};
 use crate::ui::UiMessage;
 use crate::ui::icons;
+use crate::ui::slider::PillSliderSpec;
 
 /// Returns `(current_device_name, prev_device_id, next_device_id)`.
 /// `prev` and `next` are `None` when no previous/next device exists, so `<` / `>` buttons stay hidden.
@@ -36,22 +28,6 @@ pub fn resolve_device_nav(devices: &[AudioDevice]) -> (String, Option<String>, O
     (current_name, prev_id, next_id)
 }
 
-struct VolumeSliderState {
-    dragging_mouse: bool,
-    active_finger: Option<touch::Finger>,
-    last_emitted: f32,
-}
-
-impl Default for VolumeSliderState {
-    fn default() -> Self {
-        Self {
-            dragging_mouse: false,
-            active_finger: None,
-            last_emitted: -1.0,
-        }
-    }
-}
-
 struct VolumeSliderWidget {
     volume: f32,
     is_muted: bool,
@@ -60,254 +36,44 @@ struct VolumeSliderWidget {
     palette: AppPalette,
 }
 
-impl VolumeSliderWidget {
-    /// Radius of the thumb knob.
-    fn thumb_r(&self) -> f32 {
-        (14.0 * self.scale).max(10.0)
-    }
-
-    /// Horizontal inset that keeps the thumb inside the widget at 0% and 100%.
-    fn thumb_pad(&self) -> f32 {
-        self.thumb_r() + 2.0
-    }
-
-    /// Track thickness. Deliberately chunky so it reads well on the touchscreen.
-    fn track_h(&self) -> f32 {
-        (18.0 * self.scale).max(12.0)
-    }
-
-    fn value_from_pos(&self, bounds: Rectangle, pos: Point) -> f32 {
-        let pad = self.thumb_pad();
-        let usable = (bounds.width - pad * 2.0).max(1.0);
-        ((pos.x - bounds.x - pad) / usable).clamp(0.0, 1.0)
-    }
-
-    fn maybe_emit(state: &mut VolumeSliderState, val: f32) -> Option<UiMessage> {
-        if (val - state.last_emitted).abs() >= 0.005 || val <= 0.001 || val >= 0.999 {
-            state.last_emitted = val;
-            Some(UiMessage::VolumeChanged(val))
-        } else {
-            None
-        }
-    }
-}
-
-impl Widget<UiMessage, Theme, Renderer> for VolumeSliderWidget {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<VolumeSliderState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(VolumeSliderState::default())
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size {
-            width: Length::Fill,
-            height: self.height,
-        }
-    }
-
-    fn layout(
-        &self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::atomic(limits, Length::Fill, self.height)
-    }
-
-    fn on_event(
-        &mut self,
-        tree: &mut Tree,
-        event: Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _renderer: &Renderer,
-        _clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, UiMessage>,
-        _viewport: &Rectangle,
-    ) -> iced::event::Status {
-        let state = tree.state.downcast_mut::<VolumeSliderState>();
-        let bounds = layout.bounds();
-
-        match event {
-            Event::Mouse(mouse_evt) => match mouse_evt {
-                mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                    if let Some(pos) = cursor.position_in(bounds) {
-                        state.dragging_mouse = true;
-                        let pad = self.thumb_pad();
-                        let usable = (bounds.width - pad * 2.0).max(1.0);
-                        let val = ((pos.x - pad) / usable).clamp(0.0, 1.0);
-                        state.last_emitted = val;
-                        shell.publish(UiMessage::VolumeChanged(val));
-                        return iced::event::Status::Captured;
-                    }
-                }
-                mouse::Event::CursorMoved { position } if state.dragging_mouse => {
-                    let val = self.value_from_pos(bounds, position);
-                    if let Some(msg) = Self::maybe_emit(state, val) {
-                        shell.publish(msg);
-                    }
-                    return iced::event::Status::Captured;
-                }
-                mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging_mouse => {
-                    state.dragging_mouse = false;
-                    shell.publish(UiMessage::VolumeDragEnded);
-                    return iced::event::Status::Captured;
-                }
-                _ => {}
-            },
-            Event::Touch(touch_evt) => match touch_evt {
-                touch::Event::FingerPressed { id, position } => {
-                    if bounds.contains(position) {
-                        state.active_finger = Some(id);
-                        let val = self.value_from_pos(bounds, position);
-                        state.last_emitted = val;
-                        shell.publish(UiMessage::VolumeChanged(val));
-                        return iced::event::Status::Captured;
-                    }
-                }
-                touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
-                    let val = self.value_from_pos(bounds, position);
-                    if let Some(msg) = Self::maybe_emit(state, val) {
-                        shell.publish(msg);
-                    }
-                    return iced::event::Status::Captured;
-                }
-                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
-                    if state.active_finger == Some(id) =>
-                {
-                    state.active_finger = None;
-                    shell.publish(UiMessage::VolumeDragEnded);
-                    return iced::event::Status::Captured;
-                }
-                _ => {}
-            },
-            // Alt-Tab mid-drag: the release will never arrive, so end the
-            // drag here exactly like a release (publishes VolumeDragEnded,
-            // which re-syncs the interaction timestamp in the app).
-            Event::Window(iced::window::Event::Unfocused) => {
-                let mut ended = false;
-                if state.dragging_mouse {
-                    state.dragging_mouse = false;
-                    ended = true;
-                }
-                if state.active_finger.is_some() {
-                    state.active_finger = None;
-                    ended = true;
-                }
-                if ended {
-                    shell.publish(UiMessage::VolumeDragEnded);
-                    return iced::event::Status::Captured;
-                }
-            }
-            _ => {}
-        }
-
-        iced::event::Status::Ignored
-    }
-
-    fn mouse_interaction(
-        &self,
-        _tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::default()
-        }
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-    ) {
-        use iced::advanced::Renderer as _;
-
-        let bounds = layout.bounds();
-        let w = bounds.width;
-        let h = bounds.height;
-        let pad = self.thumb_pad();
-        let usable_w = (w - pad * 2.0).max(1.0);
-        let track_h = self.track_h();
-        let track_y = bounds.y + (h - track_h) * 0.5;
-        let thumb_r = self.thumb_r();
-        let track_x = bounds.x + pad;
-
-        renderer.fill_quad(
-            Quad {
-                bounds: Rectangle::new(Point::new(track_x, track_y), Size::new(usable_w, track_h)),
-                border: Border {
-                    radius: Radius::from(track_h * 0.5),
-                    ..Border::default()
-                },
-                shadow: Shadow::default(),
-            },
-            Background::Color(self.palette.border_strong),
-        );
-
-        let frac = self.volume.clamp(0.0, 1.0);
-        let active_color = if self.is_muted {
-            self.palette.accent_danger
-        } else {
-            self.palette.accent_blue
-        };
-
-        let fill_w = usable_w * frac;
-        if fill_w > 1.0 {
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(
-                        Point::new(track_x, track_y),
-                        Size::new(fill_w, track_h),
-                    ),
-                    border: Border {
-                        radius: Radius::from(track_h * 0.5),
-                        ..Border::default()
-                    },
-                    shadow: Shadow::default(),
-                },
-                Background::Color(active_color),
-            );
-        }
-
-        let thumb_x = track_x + fill_w;
-        let thumb_y = bounds.y + h * 0.5;
-        renderer.fill_quad(
-            Quad {
-                bounds: Rectangle::new(
-                    Point::new(thumb_x - thumb_r, thumb_y - thumb_r),
-                    Size::new(thumb_r * 2.0, thumb_r * 2.0),
-                ),
-                border: Border {
-                    radius: Radius::from(thumb_r),
-                    ..Border::default()
-                },
-                shadow: Shadow {
-                    color: theme::with_alpha(Color::BLACK, 0.16),
-                    offset: Vector::new(0.0, 1.0),
-                    blur_radius: 2.0,
-                },
-            },
-            Background::Color(active_color),
-        );
-    }
-}
-
 impl From<VolumeSliderWidget> for Element<'_, UiMessage> {
     fn from(widget: VolumeSliderWidget) -> Self {
-        Element::new(widget)
+        let thumb_radius = (14.0 * widget.scale).max(10.0);
+        let track_height = (18.0 * widget.scale).max(12.0);
+        let active_color = if widget.is_muted {
+            widget.palette.accent_danger
+        } else {
+            widget.palette.accent_blue
+        };
+
+        PillSliderSpec {
+            value: if widget.volume.is_finite() {
+                widget.volume.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            enabled: true,
+            height: widget.height,
+            thumb_radius,
+            track_height,
+            track_color: widget.palette.border_strong,
+            active_color,
+            thumb_color: active_color,
+            thumb_border: Border {
+                radius: Radius::from(thumb_radius),
+                ..Border::default()
+            },
+            thumb_shadow: Shadow {
+                color: theme::with_alpha(Color::BLACK, 0.16),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 2.0,
+            },
+            emit_step: 0.005,
+            quantize: None,
+            on_change: UiMessage::VolumeChanged,
+            on_release: Some(UiMessage::VolumeDragEnded),
+        }
+        .into()
     }
 }
 

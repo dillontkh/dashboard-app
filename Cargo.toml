@@ -5,6 +5,21 @@ edition = "2024"
 rust-version = "1.85"
 description = "Windows desktop & touchscreen dashboard built with Iced for Corsair Xeneon Edge and secondary monitors"
 
+[features]
+screenshot-harness = []
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+allow_attributes_without_reason = "warn"
+map_err_ignore = "warn"
+missing_transmute_annotations = "warn"
+match_same_arms = "warn"
+cast_lossless = "warn"
+redundant_closure_for_method_calls = "warn"
+manual_let_else = "warn"
+uninlined_format_args = "warn"
+
 [dependencies]
 iced = { version = "0.13.1", default-features = false, features = ["wgpu", "auto-detect-theme", "canvas", "tokio", "advanced", "svg", "lazy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

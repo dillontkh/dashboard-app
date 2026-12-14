@@ -1,5 +1,8 @@
+//! CPU and GPU telemetry collection via `sysinfo` and Windows PDH counters.
+
 use crate::types::TelemetrySnapshot;
 use std::collections::HashMap;
+use std::fmt;
 use sysinfo::System;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
@@ -9,13 +12,25 @@ use windows::Win32::System::Performance::{
 };
 use windows::core::{PCWSTR, w};
 
-struct PdhGpuQuery {
-    query: isize,
-    counter: isize,
+/// Retry interval (in telemetry poll ticks) before re-creating a failed/unavailable PDH GPU query.
+const PDH_REINIT_INTERVAL_SAMPLES: u32 = 12;
+const PDH_MORE_DATA_RETRIES: usize = 3;
+
+struct SendPdhHandles {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
 }
+
+// SAFETY: Windows PDH handles are not thread-affine; all mutation occurs under `&mut self`
+// exclusively by the single owner (`TelemetryCollector`), which lives behind a Mutex in the app.
+unsafe impl Send for SendPdhHandles {}
+
+struct PdhGpuQuery(SendPdhHandles);
 
 impl PdhGpuQuery {
     fn new() -> Option<Self> {
+        // SAFETY: Output handles are initialized on success and freed via `PdhCloseQuery` on
+        // early failure or `Drop`. `w!(...)` produces a static NUL-terminated UTF-16 string.
         unsafe {
             let mut query = PDH_HQUERY::default();
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != ERROR_SUCCESS.0 {
@@ -37,94 +52,98 @@ impl PdhGpuQuery {
             // Prime the counter with an initial collection so the first sample has delta data.
             let _ = PdhCollectQueryData(query);
 
-            Some(Self {
-                query: query.0 as isize,
-                counter: counter.0 as isize,
-            })
+            Some(Self(SendPdhHandles { query, counter }))
         }
     }
 
-    fn sample(&self) -> Option<f32> {
-        unsafe {
-            // SAFETY (both casts): `self.query`/`self.counter` hold the raw
-            // handles returned by `PdhOpenQueryW`/`PdhAddEnglishCounterW` in
-            // `new`, stored as `isize` because the PDH handle types are raw
-            // pointers. They stay valid until `Drop` closes the query, and
-            // the owning collector is only ever sampled under a Mutex.
-            let query = PDH_HQUERY(self.query as *mut core::ffi::c_void);
-            let counter = PDH_HCOUNTER(self.counter as *mut core::ffi::c_void);
+    fn sample(&mut self) -> Option<f32> {
+        let query = self.0.query;
+        let counter = self.0.counter;
 
+        // SAFETY: `query` and `counter` remain open until `Drop` closes `query`; `&mut self`
+        // prevents concurrent collection or counter-array reads on this query.
+        unsafe {
             if PdhCollectQueryData(query) != ERROR_SUCCESS.0 {
                 return None;
             }
 
             let mut buffer_size: u32 = 0;
             let mut item_count: u32 = 0;
-            let first_status = PdhGetFormattedCounterArrayW(
-                counter,
-                PDH_FMT_DOUBLE,
-                &mut buffer_size,
-                &mut item_count,
-                None,
-            );
-
-            if first_status == ERROR_SUCCESS.0 && item_count == 0 {
-                return Some(0.0);
-            }
-            if first_status != PDH_MORE_DATA {
-                return None;
-            }
-            if buffer_size == 0 {
-                return Some(0.0);
-            }
-
+            let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = Vec::new();
             let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-            let cap = (buffer_size as usize).div_ceil(elem_size).max(1);
-            let mut buffer = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); cap];
 
-            let status = PdhGetFormattedCounterArrayW(
-                counter,
-                PDH_FMT_DOUBLE,
-                &mut buffer_size,
-                &mut item_count,
-                Some(buffer.as_mut_ptr()),
-            );
-            if status != ERROR_SUCCESS.0 {
-                return None;
+            for attempt in 0..PDH_MORE_DATA_RETRIES {
+                if attempt == 0 {
+                    let first_status = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut buffer_size,
+                        &mut item_count,
+                        None,
+                    );
+                    if first_status == ERROR_SUCCESS.0 && item_count == 0 {
+                        return Some(0.0);
+                    }
+                    if first_status != PDH_MORE_DATA {
+                        return None;
+                    }
+                    if buffer_size == 0 {
+                        return Some(0.0);
+                    }
+                }
+
+                let cap = (buffer_size as usize).div_ceil(elem_size).max(1);
+                if buffer.len() < cap {
+                    buffer.resize(cap, PDH_FMT_COUNTERVALUE_ITEM_W::default());
+                }
+
+                let status = PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buffer_size,
+                    &mut item_count,
+                    Some(buffer.as_mut_ptr()),
+                );
+                if status == ERROR_SUCCESS.0 {
+                    let items = &buffer[..(item_count as usize).min(buffer.len())];
+                    let mut owned_names = Vec::with_capacity(items.len());
+                    let mut values = Vec::with_capacity(items.len());
+
+                    for item in items {
+                        let name = if item.szName.is_null() {
+                            String::new()
+                        } else {
+                            item.szName.to_string().unwrap_or_default()
+                        };
+                        let val = item.FmtValue.Anonymous.doubleValue;
+                        owned_names.push(name);
+                        values.push(val);
+                    }
+
+                    let pairs: Vec<(&str, f64)> = owned_names
+                        .iter()
+                        .map(String::as_str)
+                        .zip(values.iter().copied())
+                        .collect();
+
+                    return Some(aggregate_gpu_engine_samples(&pairs));
+                }
+                if status != PDH_MORE_DATA {
+                    return None;
+                }
             }
 
-            let items = &buffer[..(item_count as usize).min(buffer.len())];
-            let mut owned_names = Vec::with_capacity(items.len());
-            let mut values = Vec::with_capacity(items.len());
-
-            for item in items {
-                let name = if item.szName.is_null() {
-                    String::new()
-                } else {
-                    item.szName.to_string().unwrap_or_default()
-                };
-                let val = item.FmtValue.Anonymous.doubleValue;
-                owned_names.push(name);
-                values.push(val);
-            }
-
-            let pairs: Vec<(&str, f64)> = owned_names
-                .iter()
-                .map(|s| s.as_str())
-                .zip(values.iter().copied())
-                .collect();
-
-            Some(aggregate_gpu_engine_samples(&pairs))
+            None
         }
     }
 }
 
 impl Drop for PdhGpuQuery {
     fn drop(&mut self) {
+        // SAFETY: `self.0.query` was returned by `PdhOpenQueryW` and is closed at most once here.
         unsafe {
-            let query = PDH_HQUERY(self.query as *mut core::ffi::c_void);
-            if !query.0.is_null() {
-                let _ = PdhCloseQuery(query);
+            if !self.0.query.0.is_null() {
+                let _ = PdhCloseQuery(self.0.query);
             }
         }
     }
@@ -152,11 +171,11 @@ impl TelemetryCollector {
     }
 
     pub fn sample(&mut self) -> TelemetrySnapshot {
-        // If PDH failed at startup (counter unavailable yet), retry every
-        // dozen samples instead of reporting GPU unavailable forever.
+        // If PDH failed at startup or went stale (e.g. driver reset), retry periodically
+        // instead of reporting GPU unavailable forever.
         if self.pdh.is_none() {
             self.pdh_retry_counter += 1;
-            if self.pdh_retry_counter >= 12 {
+            if self.pdh_retry_counter >= PDH_REINIT_INTERVAL_SAMPLES {
                 self.pdh_retry_counter = 0;
                 self.pdh = PdhGpuQuery::new();
             }
@@ -169,10 +188,13 @@ impl TelemetryCollector {
             0.0
         };
 
-        let (gpu_percent, gpu_available) = match &self.pdh {
+        let (gpu_percent, gpu_available) = match &mut self.pdh {
             Some(pdh) => match pdh.sample() {
                 Some(gpu) => (gpu, true),
-                None => (0.0, false),
+                None => {
+                    self.pdh = None;
+                    (0.0, false)
+                }
             },
             None => (0.0, false),
         };
@@ -188,6 +210,15 @@ impl TelemetryCollector {
 impl Default for TelemetryCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for TelemetryCollector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetryCollector")
+            .field("pdh_active", &self.pdh.is_some())
+            .field("pdh_retry_counter", &self.pdh_retry_counter)
+            .finish_non_exhaustive()
     }
 }
 
@@ -234,7 +265,7 @@ pub fn aggregate_gpu_engine_samples(samples: &[(&str, f64)]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::aggregate_gpu_engine_samples;
+    use super::{aggregate_gpu_engine_samples, parse_adapter_and_engine};
 
     #[test]
     fn empty_samples_returns_zero() {
@@ -282,5 +313,18 @@ mod tests {
             ("pid_4_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", -5.0),
         ];
         assert_eq!(aggregate_gpu_engine_samples(&samples), 100.0);
+    }
+
+    #[test]
+    fn parse_adapter_and_engine_handles_edge_formats() {
+        assert_eq!(parse_adapter_and_engine("no_markers"), ("", "no_markers"));
+        assert_eq!(
+            parse_adapter_and_engine("pid_1_luid_0x0_0x2_phys_0_engtype_3D"),
+            ("luid_0x0_0x2_phys_0", "3D")
+        );
+        assert_eq!(
+            parse_adapter_and_engine("pid_1_eng_0_engtype_Copy"),
+            ("", "Copy")
+        );
     }
 }

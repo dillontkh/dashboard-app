@@ -17,7 +17,11 @@ struct SpectrumWidget<'a> {
 }
 
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     Color {
         r: a.r + (b.r - a.r) * t,
         g: a.g + (b.g - a.g) * t,
@@ -27,11 +31,21 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 }
 
 fn sample_band(values: &[f32; VISUALIZER_BAND_COUNT], frac: f32) -> f32 {
-    let scaled = frac.clamp(0.0, 1.0) * ((VISUALIZER_BAND_COUNT - 1) as f32);
-    let i0 = scaled.floor() as usize;
+    let f = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let scaled = f * ((VISUALIZER_BAND_COUNT - 1) as f32);
+    let i0 = (scaled.floor() as usize).min(VISUALIZER_BAND_COUNT - 1);
     let i1 = (i0 + 1).min(VISUALIZER_BAND_COUNT - 1);
     let t = scaled - (i0 as f32);
-    (values[i0] * (1.0 - t) + values[i1] * t).clamp(0.0, 1.0)
+    let raw = values[i0] * (1.0 - t) + values[i1] * t;
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'_> {
@@ -193,4 +207,30 @@ pub fn view<'a, Message: 'a>(
             .into()
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_band_handles_nan_and_interpolates() {
+        let mut bands = [0.0_f32; VISUALIZER_BAND_COUNT];
+        bands[0] = 0.2;
+        bands[1] = 0.8;
+        bands[2] = f32::NAN;
+        bands[VISUALIZER_BAND_COUNT - 1] = 1.5;
+
+        assert_eq!(sample_band(&bands, f32::NAN), 0.2);
+        assert_eq!(sample_band(&bands, 0.05), 0.0);
+        assert_eq!(sample_band(&bands, 1.0), 1.0);
+    }
+
+    #[test]
+    fn lerp_color_clamps_non_finite() {
+        let a = Color::from_rgb(0.0, 0.5, 1.0);
+        let b = Color::from_rgb(1.0, 0.5, 0.0);
+        assert_eq!(lerp_color(a, b, f32::NAN), a);
+        assert_eq!(lerp_color(a, b, 2.0), b);
+    }
 }

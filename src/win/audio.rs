@@ -1,5 +1,8 @@
-use super::com::ComGuard;
+//! Windows Core Audio volume, mute, default-device switching, and hot-swap notifications.
+
+use super::com::{ComGuard, pwstr_to_string_and_free};
 use crate::types::{AudioDevice, AudioDeviceKind, AudioState};
+use std::fmt;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
@@ -11,10 +14,8 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows_core::{
-    GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, implement, interface,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
+use windows_core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, implement, interface};
 
 // Undocumented Windows Core Audio policy configuration COM interface used to switch default audio endpoints.
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -67,22 +68,9 @@ unsafe trait IPolicyConfig: IUnknown {
     unsafe fn set_endpoint_visibility(&self, device_id: PCWSTR, visible: i32) -> HRESULT;
 }
 
-fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
-    if pwstr.is_null() {
-        return String::new();
-    }
-    // SAFETY: `pwstr` comes from `IMMDevice::GetId`, which returns a
-    // NUL-terminated UTF-16 string the caller must release with CoTaskMemFree.
-    // We read it with `PWSTR::to_string` (valid UTF-16 by the COM contract),
-    // then free it exactly once before returning.
-    unsafe {
-        let s = pwstr.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
-        s
-    }
-}
-
 fn get_device_id(device: &IMMDevice) -> Option<String> {
+    // SAFETY: `device` is an active COM `IMMDevice`; `GetId` allocates a CoTaskMem `PWSTR`
+    // that `pwstr_to_string_and_free` frees before returning.
     unsafe {
         let pwstr = device.GetId().ok()?;
         let id = pwstr_to_string_and_free(pwstr);
@@ -91,6 +79,8 @@ fn get_device_id(device: &IMMDevice) -> Option<String> {
 }
 
 fn get_device_friendly_name(device: &IMMDevice) -> String {
+    // SAFETY: `device` is a live COM object; `OpenPropertyStore` / `GetValue` initialize COM types
+    // safely via `windows` wrappers.
     unsafe {
         let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
             return String::from("Unknown Audio Device");
@@ -108,6 +98,7 @@ fn get_device_friendly_name(device: &IMMDevice) -> String {
 }
 
 fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    // SAFETY: Caller has initialized COM on the current thread via `ComGuard`.
     unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| format!("Failed to create IMMDeviceEnumerator: {e}"))
@@ -117,6 +108,7 @@ fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
 fn default_endpoint_volume(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<IAudioEndpointVolume, String> {
+    // SAFETY: `enumerator` is an initialized COM `IMMDeviceEnumerator` on the current thread.
     unsafe {
         let endpoint = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -132,6 +124,8 @@ fn enumerate_devices(
     flow: EDataFlow,
     kind: AudioDeviceKind,
 ) -> Vec<AudioDevice> {
+    // SAFETY: `enumerator` and its enumerated `IMMDeviceCollection` / `IMMDevice` instances are
+    // valid COM objects on this thread.
     let default_id = unsafe {
         enumerator
             .GetDefaultAudioEndpoint(flow, eConsole)
@@ -139,15 +133,18 @@ fn enumerate_devices(
             .and_then(|dev| get_device_id(&dev))
     };
 
+    // SAFETY: `enumerator` is an active COM `IMMDeviceEnumerator`; we only enumerate active endpoints.
     let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) })
     else {
         return Vec::new();
     };
 
+    // SAFETY: `collection` is a valid `IMMDeviceCollection` obtained above.
     let count = unsafe { collection.GetCount().unwrap_or(0) };
     let mut devices = Vec::with_capacity(count as usize);
 
     for i in 0..count {
+        // SAFETY: `i < count` is within `collection`'s element count.
         let Ok(device) = (unsafe { collection.Item(i) }) else {
             continue;
         };
@@ -168,22 +165,35 @@ fn enumerate_devices(
 }
 
 pub fn get_audio_state() -> AudioState {
-    let Ok(_com) = ComGuard::new() else {
-        return AudioState::default();
+    let _com = match ComGuard::new() {
+        Ok(guard) => guard,
+        Err(err) => {
+            crate::app_log::log_line(&format!("get_audio_state COM init failed: {err}"));
+            return AudioState::default();
+        }
     };
-    let Ok(enumerator) = create_enumerator() else {
-        return AudioState::default();
+    let enumerator = match create_enumerator() {
+        Ok(e) => e,
+        Err(err) => {
+            crate::app_log::log_line(&format!("get_audio_state enumerator failed: {err}"));
+            return AudioState::default();
+        }
     };
 
     let (master_volume, is_muted) = match default_endpoint_volume(&enumerator) {
-        Ok(vol) => unsafe {
-            let level = vol
-                .GetMasterVolumeLevelScalar()
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0);
-            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            (level, muted)
-        },
+        Ok(vol) => {
+            // SAFETY: `vol` is an activated `IAudioEndpointVolume` on this thread.
+            unsafe {
+                let raw = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                let level = if raw.is_finite() {
+                    raw.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let muted = vol.GetMute().is_ok_and(windows_core::BOOL::as_bool);
+                (level, muted)
+            }
+        }
         Err(_) => (0.5, false),
     };
 
@@ -207,6 +217,8 @@ pub fn set_default_audio_device(device_id: &str) -> Result<(), String> {
     let wide_id = HSTRING::from(device_id);
     let id_pcwstr = PCWSTR::from_raw(wide_id.as_ptr());
 
+    // SAFETY: `ComGuard` initialized COM on this thread and `wide_id` stays alive across all
+    // `IPolicyConfig::set_default_endpoint` calls.
     unsafe {
         let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
             .map_err(|e| format!("Failed to create IPolicyConfig client: {e}"))?;
@@ -244,16 +256,43 @@ impl AudioController {
         ));
         let worker_shared = std::sync::Arc::clone(&shared);
 
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("xeneon-audio-ctrl".to_string())
             .spawn(move || {
-                let Ok(_com) = ComGuard::new() else {
-                    return;
+                let _com = match ComGuard::new() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        crate::app_log::log_line(&format!(
+                            "audio controller COM init failed: {err}"
+                        ));
+                        return;
+                    }
                 };
                 let mut enumerator = create_enumerator().ok();
                 let mut endpoint: Option<IAudioEndpointVolume> = enumerator
                     .as_ref()
                     .and_then(|e| default_endpoint_volume(e).ok());
+
+                let apply_with_retry = |enumerator: &mut Option<IMMDeviceEnumerator>,
+                                        endpoint: &mut Option<IAudioEndpointVolume>,
+                                        op: &dyn Fn(
+                    &IAudioEndpointVolume,
+                )
+                    -> windows_core::Result<()>| {
+                    if let Some(ep) = endpoint.as_ref() {
+                        if op(ep).is_ok() {
+                            return;
+                        }
+                    }
+                    *endpoint = enumerator
+                        .as_ref()
+                        .and_then(|e| default_endpoint_volume(e).ok());
+                    let retry_ok = endpoint.as_ref().is_some_and(|ep| op(ep).is_ok());
+                    if !retry_ok {
+                        *endpoint = None;
+                        *enumerator = create_enumerator().ok();
+                    }
+                };
 
                 loop {
                     let (vol, mute, invalidate, shutdown) = {
@@ -298,70 +337,75 @@ impl AudioController {
                     }
 
                     if let Some(level) = vol {
-                        let clamped = level.clamp(0.0, 1.0);
-                        let mut applied = false;
-                        if let Some(ep) = &endpoint {
-                            if unsafe {
-                                ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
-                                    .is_ok()
-                            } {
-                                applied = true;
-                            }
-                        }
-                        if !applied {
-                            endpoint = enumerator
-                                .as_ref()
-                                .and_then(|e| default_endpoint_volume(e).ok());
-                            if let Some(ep) = &endpoint {
-                                let _ = unsafe {
-                                    ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
-                                };
-                            }
-                        }
+                        let clamped = if level.is_finite() {
+                            level.clamp(0.0, 1.0)
+                        } else {
+                            continue;
+                        };
+                        apply_with_retry(&mut enumerator, &mut endpoint, &|ep| {
+                            // SAFETY: `ep` is an active `IAudioEndpointVolume` on this MTA thread.
+                            unsafe { ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) }
+                        });
                     }
 
                     if let Some(muted) = mute {
-                        let mut applied = false;
-                        if let Some(ep) = &endpoint {
-                            if unsafe { ep.SetMute(muted, std::ptr::null()).is_ok() } {
-                                applied = true;
-                            }
-                        }
-                        if !applied {
-                            endpoint = enumerator
-                                .as_ref()
-                                .and_then(|e| default_endpoint_volume(e).ok());
-                            if let Some(ep) = &endpoint {
-                                let _ = unsafe { ep.SetMute(muted, std::ptr::null()) };
-                            }
-                        }
+                        apply_with_retry(&mut enumerator, &mut endpoint, &|ep| {
+                            // SAFETY: `ep` is an active `IAudioEndpointVolume` on this MTA thread.
+                            unsafe { ep.SetMute(muted, std::ptr::null()) }
+                        });
                     }
                 }
             })
-            .ok();
+        {
+            crate::app_log::log_line(&format!("failed to spawn audio controller thread: {err}"));
+        }
 
         Self { shared }
     }
 
     pub fn set_volume(&self, level: f32) {
-        if let Ok(mut guard) = self.shared.0.lock() {
-            guard.volume = Some(level.clamp(0.0, 1.0));
-            self.shared.1.notify_one();
+        if !level.is_finite() {
+            return;
         }
+        let mut guard = self
+            .shared
+            .0
+            .lock()
+            .expect("audio controller mutex poisoned");
+        guard.volume = Some(level.clamp(0.0, 1.0));
+        self.shared.1.notify_one();
     }
 
     pub fn set_mute(&self, muted: bool) {
-        if let Ok(mut guard) = self.shared.0.lock() {
-            guard.mute = Some(muted);
-            self.shared.1.notify_one();
-        }
+        let mut guard = self
+            .shared
+            .0
+            .lock()
+            .expect("audio controller mutex poisoned");
+        guard.mute = Some(muted);
+        self.shared.1.notify_one();
     }
 
     pub fn invalidate_cache(&self) {
-        if let Ok(mut guard) = self.shared.0.lock() {
-            guard.invalidate_cache = true;
-            self.shared.1.notify_one();
-        }
+        let mut guard = self
+            .shared
+            .0
+            .lock()
+            .expect("audio controller mutex poisoned");
+        guard.invalidate_cache = true;
+        self.shared.1.notify_one();
+    }
+}
+
+impl Default for AudioController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for AudioController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioController").finish_non_exhaustive()
     }
 }
 
@@ -602,9 +646,9 @@ impl<B: WatcherBackend> Drop for AudioWatcherCore<B> {
 
 struct ComAttachedEndpoint {
     device_id: String,
-    // Keep the IMMDevice alive for as long as its activated IAudioEndpointVolume is registered.
-    _device: IMMDevice,
+    // Drop the activated endpoint volume before its parent `IMMDevice`.
     volume: IAudioEndpointVolume,
+    _device: IMMDevice,
 }
 
 struct ComWatcherBackend {
@@ -622,13 +666,19 @@ impl WatcherBackend for ComWatcherBackend {
     }
 
     fn create_enumerator(&mut self) -> Result<Self::Enumerator, ()> {
-        let enumerator = create_enumerator().map_err(|_| ())?;
+        let enumerator = create_enumerator().map_err(|err| {
+            crate::app_log::log_line(&format!("audio watcher enumerator creation failed: {err}"));
+        })?;
         // SAFETY: `self.device_client` is a valid COM object implementing `IMMNotificationClient`
         // registered on the watcher's MTA thread.
         unsafe {
             enumerator
                 .RegisterEndpointNotificationCallback(&self.device_client)
-                .map_err(|_| ())?;
+                .map_err(|err| {
+                    crate::app_log::log_line(&format!(
+                        "audio watcher RegisterEndpointNotificationCallback failed: {err}"
+                    ));
+                })?;
         }
         Ok(enumerator)
     }
@@ -671,8 +721,8 @@ impl WatcherBackend for ComWatcherBackend {
 
             Ok(ComAttachedEndpoint {
                 device_id,
-                _device: device,
                 volume,
+                _device: device,
             })
         }
     }

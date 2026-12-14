@@ -1,6 +1,6 @@
 use iced::border::Radius;
 use iced::theme::Palette;
-use iced::widget::{button, container, overlay, pick_list, text_input, toggler};
+use iced::widget::{button, container, overlay, scrollable};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
 
 use crate::config::{ThemeCustomization, ThemeMode};
@@ -247,23 +247,25 @@ pub fn resolve(mode: ThemeMode, custom: &ThemeCustomization) -> AppPalette {
     };
 
     let parse = |hex: &Option<String>| hex.as_deref().and_then(parse_hex_color);
+    let accent_hover = parse(&o.accent_hover);
+    let accent_pressed = parse(&o.accent_pressed);
 
     if let Some(accent) = parse(&o.accent) {
         p.accent_blue = accent;
         // Derive when there is no *usable* override: an unparsable string
         // falls back to the built-in palette below, which would clash with
         // the custom accent, so derivation must win over the invalid string.
-        if parse(&o.accent_hover).is_none() {
+        if accent_hover.is_none() {
             p.accent_hover = darken(accent, 0.13);
         }
-        if parse(&o.accent_pressed).is_none() {
+        if accent_pressed.is_none() {
             p.accent_pressed = darken(accent, 0.24);
         }
     }
-    if let Some(hover) = parse(&o.accent_hover) {
+    if let Some(hover) = accent_hover {
         p.accent_hover = hover;
     }
-    if let Some(pressed) = parse(&o.accent_pressed) {
+    if let Some(pressed) = accent_pressed {
         p.accent_pressed = pressed;
     }
     if let Some(secondary) = parse(&o.accent_secondary) {
@@ -401,19 +403,6 @@ pub fn card_style(p: AppPalette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn elevated_card_style(p: AppPalette) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        text_color: Some(p.text_primary),
-        background: Some(Background::Color(p.bg_elevated)),
-        border: Border {
-            color: p.border_subtle,
-            width: 1.0,
-            radius: Radius::from(16.0),
-        },
-        shadow: Shadow::default(),
-    }
-}
-
 pub fn pill_container_style(p: AppPalette) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         text_color: Some(p.text_primary),
@@ -443,10 +432,9 @@ pub fn edit_overlay_bar_style(p: AppPalette) -> impl Fn(&Theme) -> container::St
 pub fn icon_ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let bg = match status {
-            button::Status::Active => Color::TRANSPARENT,
+            button::Status::Active | button::Status::Disabled => Color::TRANSPARENT,
             button::Status::Hovered => p.bg_hover,
             button::Status::Pressed => p.border_strong,
-            button::Status::Disabled => Color::TRANSPARENT,
         };
         button::Style {
             background: Some(Background::Color(bg)),
@@ -574,30 +562,6 @@ pub fn ghost_button_style(p: AppPalette) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
-pub fn device_pick_list_style(
-    p: AppPalette,
-) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
-    move |_theme: &Theme, status: pick_list::Status| {
-        let (bg, border_color) = match status {
-            pick_list::Status::Active => (p.bg_card, p.border_subtle),
-            pick_list::Status::Hovered => (p.bg_hover, p.border_strong),
-            pick_list::Status::Opened => (p.bg_card, p.accent_blue),
-        };
-
-        pick_list::Style {
-            text_color: p.text_primary,
-            placeholder_color: p.text_muted,
-            handle_color: p.text_secondary,
-            background: Background::Color(bg),
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: Radius::from(10.0),
-            },
-        }
-    }
-}
-
 pub fn device_menu_style(p: AppPalette) -> impl Fn(&Theme) -> overlay::menu::Style {
     move |_theme: &Theme| overlay::menu::Style {
         background: Background::Color(p.bg_card),
@@ -612,71 +576,59 @@ pub fn device_menu_style(p: AppPalette) -> impl Fn(&Theme) -> overlay::menu::Sty
     }
 }
 
-pub fn text_input_style(p: AppPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    text_input_style_with(p, false)
-}
-
-/// [`text_input_style`] for a field whose content is not acceptable as typed:
-/// same shape, but the text and the border read as an error in every state, so
-/// the red can never be mistaken for the accent-blue focus ring.
-pub fn text_input_invalid_style(
-    p: AppPalette,
-) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    text_input_style_with(p, true)
-}
-
-fn text_input_style_with(
-    p: AppPalette,
-    invalid: bool,
-) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    move |_theme: &Theme, status: text_input::Status| {
-        let (bg, border_color) = match status {
-            text_input::Status::Active => (p.bg_card, p.border_subtle),
-            text_input::Status::Hovered => (p.bg_card, p.border_strong),
-            text_input::Status::Focused => (p.bg_card, p.accent_blue),
-            text_input::Status::Disabled => (p.bg_elevated, p.border_subtle),
-        };
-
-        text_input::Style {
-            background: Background::Color(bg),
-            border: Border {
-                color: if invalid {
-                    p.accent_danger
-                } else {
-                    border_color
-                },
-                width: 1.0,
-                radius: Radius::from(10.0),
-            },
-            icon: p.text_secondary,
-            placeholder: p.text_muted,
-            value: if invalid {
-                p.accent_danger
+/// Thin macOS-style overlay scrollbar with a transparent track and rounded pill thumb.
+pub fn scrollable_style(p: AppPalette) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |_theme: &Theme, status: scrollable::Status| {
+        let make_rail = |hovered: bool, dragged: bool| {
+            let scroller_alpha = if dragged {
+                0.45
+            } else if hovered {
+                0.34
+            } else if matches!(status, scrollable::Status::Hovered { .. }) {
+                0.22
             } else {
-                p.text_primary
-            },
-            selection: with_alpha(p.accent_blue, 0.25),
-        }
-    }
-}
-
-pub fn toggler_style(p: AppPalette) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
-    move |_theme: &Theme, status: toggler::Status| {
-        let bg = match status {
-            toggler::Status::Active { is_toggled: true } => p.accent_blue,
-            toggler::Status::Hovered { is_toggled: true } => p.accent_hover,
-            toggler::Status::Active { is_toggled: false } => p.border_strong,
-            toggler::Status::Hovered { is_toggled: false } => p.text_muted,
-            toggler::Status::Disabled => p.bg_elevated,
+                0.14
+            };
+            scrollable::Rail {
+                background: None,
+                border: Border::default(),
+                scroller: scrollable::Scroller {
+                    color: with_alpha(p.text_primary, scroller_alpha),
+                    border: Border {
+                        radius: Radius::from(999.0),
+                        ..Border::default()
+                    },
+                },
+            }
         };
-
-        toggler::Style {
-            background: bg,
-            background_border_width: 0.0,
-            background_border_color: Color::TRANSPARENT,
-            foreground: Color::WHITE,
-            foreground_border_width: 0.0,
-            foreground_border_color: Color::TRANSPARENT,
+        let (v_hovered, h_hovered, v_dragged, h_dragged) = match status {
+            scrollable::Status::Dragged {
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_dragged,
+                ..
+            } => (
+                false,
+                false,
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_dragged,
+            ),
+            scrollable::Status::Hovered {
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+                ..
+            } => (
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+                false,
+                false,
+            ),
+            _ => (false, false, false, false),
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: make_rail(v_hovered, v_dragged),
+            horizontal_rail: make_rail(h_hovered, h_dragged),
+            gap: None,
         }
     }
 }
@@ -737,30 +689,6 @@ mod tests {
             "", "#", "3B8", "#3B8", "3B82F", "#3B82F", "3B82F68", "GGGGGG", "#3B82F6;", "+B82F6",
         ] {
             assert_eq!(parse_full_hex_color(rejected), None, "{rejected:?}");
-        }
-    }
-
-    #[test]
-    fn invalid_text_input_style_reads_as_an_error_in_every_state() {
-        use text_input::Status;
-        let p = palette(ThemeMode::Dark);
-        for status in [
-            Status::Active,
-            Status::Hovered,
-            Status::Focused,
-            Status::Disabled,
-        ] {
-            let normal = text_input_style(p)(&Theme::Dark, status);
-            let invalid = text_input_invalid_style(p)(&Theme::Dark, status);
-            // Everything but the error ink is identical...
-            assert_eq!(normal.background, invalid.background);
-            assert_eq!(normal.border.width, invalid.border.width);
-            assert_eq!(normal.border.radius, invalid.border.radius);
-            // ...and the error ink is the danger color, never the focus blue.
-            assert_eq!(invalid.border.color, p.accent_danger);
-            assert_eq!(invalid.value, p.accent_danger);
-            assert_ne!(normal.border.color, invalid.border.color);
-            assert_ne!(normal.value, invalid.value);
         }
     }
 

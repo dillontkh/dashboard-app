@@ -336,12 +336,14 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (Status, Option<UiMessage>) {
-        let (col_bounds, cards, frame_rect) = compute_geometry(self.layout, bounds.size());
-
         match event {
             Event::Mouse(mouse_evt) => match mouse_evt {
-                mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                mouse::Event::ButtonPressed(mouse::Button::Left)
+                    if state.dragging.is_none() && state.active_finger.is_none() =>
+                {
                     if let Some(pos) = cursor.position_in(bounds) {
+                        let (col_bounds, cards, frame_rect) =
+                            compute_geometry(self.layout, bounds.size());
                         if let Some(card) = cards.iter().find(|c| c.rect.contains(pos)) {
                             state.dragging = Some(card.kind);
                             state.drag_pos = pos;
@@ -351,13 +353,19 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
                         }
                     }
                 }
-                mouse::Event::CursorMoved { position } if state.dragging.is_some() => {
+                mouse::Event::CursorMoved { position }
+                    if state.dragging.is_some() && state.active_finger.is_none() =>
+                {
+                    let (col_bounds, cards, frame_rect) =
+                        compute_geometry(self.layout, bounds.size());
                     let local = Point::new(position.x - bounds.x, position.y - bounds.y);
                     state.drag_pos = local;
                     state.hover_target = hit_test_drop(local, &col_bounds, &cards, frame_rect);
                     return (Status::Captured, None);
                 }
-                mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging.is_some() => {
+                mouse::Event::ButtonReleased(mouse::Button::Left)
+                    if state.dragging.is_some() && state.active_finger.is_none() =>
+                {
                     let kind = state.dragging.take();
                     let target = state.hover_target.take();
                     if let (Some(k), Some(t)) = (kind, target) {
@@ -371,8 +379,14 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
                 _ => {}
             },
             Event::Touch(touch_evt) => match touch_evt {
-                touch::Event::FingerPressed { id, position } => {
-                    let local = Point::new(position.x - bounds.x, position.y - bounds.y);
+                touch::Event::FingerPressed { id, position }
+                    if state.dragging.is_none() && state.active_finger.is_none() =>
+                {
+                    let (col_bounds, cards, frame_rect) =
+                        compute_geometry(self.layout, bounds.size());
+                    let local = cursor.position_in(bounds).unwrap_or_else(|| {
+                        Point::new(position.x - bounds.x, position.y - bounds.y)
+                    });
                     if let Some(card) = cards.iter().find(|c| c.rect.contains(local)) {
                         state.active_finger = Some(id);
                         state.dragging = Some(card.kind);
@@ -382,6 +396,8 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
                     }
                 }
                 touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
+                    let (col_bounds, cards, frame_rect) =
+                        compute_geometry(self.layout, bounds.size());
                     let local = Point::new(position.x - bounds.x, position.y - bounds.y);
                     state.drag_pos = local;
                     state.hover_target = hit_test_drop(local, &col_bounds, &cards, frame_rect);
@@ -439,29 +455,34 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
         let (col_bounds, cards, frame_rect) = compute_geometry(self.layout, bounds.size());
         let local_cursor = cursor.position_in(bounds);
 
-        // Outer monitor bezel representing the Xeneon Edge 32:9 canvas
+        // Subtle 32:9 monitor canvas inside the Settings Layout card (respects Background override).
         let bezel =
-            Path::rounded_rectangle(frame_rect.position(), frame_rect.size(), Radius::from(14.0));
+            Path::rounded_rectangle(frame_rect.position(), frame_rect.size(), Radius::from(12.0));
         frame.fill(&bezel, self.palette.bg_canvas);
         frame.stroke(
             &bezel,
             Stroke::default()
-                .with_width(1.25)
-                .with_color(self.palette.border_strong),
+                .with_width(1.0)
+                .with_color(self.palette.border_subtle),
         );
 
         for card in &cards {
             let is_dragged = state.dragging == Some(card.kind);
-            let is_hovered = state.dragging.is_none()
-                && local_cursor.map(|p| card.rect.contains(p)).unwrap_or(false);
+            let is_hovered =
+                state.dragging.is_none() && local_cursor.is_some_and(|p| card.rect.contains(p));
 
             let card_path =
                 Path::rounded_rectangle(card.rect.position(), card.rect.size(), Radius::from(10.0));
 
-            let bg = if is_dragged {
-                theme::with_alpha(self.palette.bg_card, 0.35)
+            let resting_fill = if self.palette.is_dark {
+                self.palette.bg_elevated
             } else {
                 self.palette.bg_card
+            };
+            let bg = if is_dragged {
+                theme::with_alpha(resting_fill, 0.35)
+            } else {
+                resting_fill
             };
             let border_color = if is_hovered {
                 self.palette.accent_blue
@@ -489,13 +510,13 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
                     let line_x = if insert_col == 0 {
                         col_bounds
                             .first()
-                            .map(|c| c.x - 5.0)
-                            .unwrap_or(frame_rect.x + 12.0)
+                            .map_or(frame_rect.x + 12.0, |c| c.x - 5.0)
                     } else if insert_col >= col_bounds.len() {
                         col_bounds
                             .last()
-                            .map(|c| c.x + c.width + 5.0)
-                            .unwrap_or(frame_rect.x + frame_rect.width - 12.0)
+                            .map_or(frame_rect.x + frame_rect.width - 12.0, |c| {
+                                c.x + c.width + 5.0
+                            })
                     } else {
                         let left_end =
                             col_bounds[insert_col - 1].x + col_bounds[insert_col - 1].width;
@@ -523,8 +544,7 @@ impl canvas::Program<UiMessage, Theme, Renderer> for LayoutReplicaProgram<'_> {
                         } else if order >= col_cards.len() {
                             col_cards
                                 .last()
-                                .map(|c| c.rect.y + c.rect.height + 2.0)
-                                .unwrap_or(frame_rect.y + 14.0)
+                                .map_or(frame_rect.y + 14.0, |c| c.rect.y + c.rect.height + 2.0)
                         } else {
                             let prev_end =
                                 col_cards[order - 1].rect.y + col_cards[order - 1].rect.height;

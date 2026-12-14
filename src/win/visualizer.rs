@@ -1,4 +1,7 @@
+//! Real-time WASAPI loopback audio capture and FFT spectrum analyzer.
+
 use std::f32::consts::PI;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -11,7 +14,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows_core::GUID;
 
-use super::com::ComGuard;
+use super::com::{ComGuard, pwstr_to_string_and_free};
 use crate::types::{VISUALIZER_BAND_COUNT, VisualizerSnapshot};
 
 const FFT_SIZE: usize = 2048;
@@ -283,17 +286,27 @@ impl SpectrumAnalyzer {
     }
 }
 
+impl Default for SpectrumAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for SpectrumAnalyzer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpectrumAnalyzer")
+            .field("had_signal", &self.had_signal)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_render_endpoint_and_id(enumerator: &IMMDeviceEnumerator) -> Option<(IMMDevice, String)> {
+    // SAFETY: `enumerator` is an active `IMMDeviceEnumerator` on the MTA capture thread,
+    // and `GetId()` allocates a COM `PWSTR` freed via `pwstr_to_string_and_free`.
     unsafe {
         let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let pwstr = dev.GetId().ok()?;
-        let id = if pwstr.is_null() {
-            String::new()
-        } else {
-            let s = pwstr.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
-            s
-        };
+        let id = pwstr_to_string_and_free(pwstr);
         if id.is_empty() { None } else { Some((dev, id)) }
     }
 }
@@ -302,26 +315,39 @@ fn current_default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String>
     default_render_endpoint_and_id(enumerator).map(|(_, id)| id)
 }
 
-// SAFETY (caller): `fmt_ptr` must point to a valid `WAVEFORMATEX` (from
-// `IAudioClient::GetMixFormat`, CoTaskMem-owned by the caller, who frees it
-// after `Initialize`). The extensible read is additionally gated on
-// `cbSize >= 22` below.
+/// Parses a COM/WASAPI `WAVEFORMATEX` (or `WAVEFORMATEXTENSIBLE`) pointer into validated sample layout.
+///
+/// # Safety
+///
+/// `fmt_ptr` must be null or point to a valid `WAVEFORMATEX` allocation (such as from
+/// `IAudioClient::GetMixFormat`). When `wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG` and
+/// `cbSize >= 22`, `fmt_ptr` must point to a full `WAVEFORMATEXTENSIBLE`.
 unsafe fn parse_wave_format(fmt_ptr: *const WAVEFORMATEX) -> Option<AudioSampleFormat> {
     if fmt_ptr.is_null() {
         return None;
     }
+    // SAFETY: Caller guarantees `fmt_ptr` points to a readable `WAVEFORMATEX` header.
     let wfx = unsafe { std::ptr::read_unaligned(fmt_ptr) };
-    let channels = wfx.nChannels.max(1);
-    let sample_rate = wfx.nSamplesPerSec.max(8_000);
+    let channels = wfx.nChannels;
     let bits_per_sample = wfx.wBitsPerSample;
+    if channels == 0 || bits_per_sample == 0 || bits_per_sample % 8 != 0 {
+        return None;
+    }
+    let expected_align = channels.checked_mul(bits_per_sample / 8)?;
+    if wfx.nBlockAlign != expected_align {
+        return None;
+    }
+
+    let sample_rate = wfx.nSamplesPerSec.max(8_000);
     let format_tag = wfx.wFormatTag;
     let cb_size = wfx.cbSize;
 
     let is_float = match format_tag {
         WAVE_FORMAT_IEEE_FLOAT_TAG => true,
         WAVE_FORMAT_PCM_TAG => false,
-        WAVE_FORMAT_EXTENSIBLE_TAG if (cb_size as usize) >= 22 => {
-            let ext = unsafe { std::ptr::read_unaligned(fmt_ptr as *const WAVEFORMATEXTENSIBLE) };
+        WAVE_FORMAT_EXTENSIBLE_TAG if usize::from(cb_size) >= 22 => {
+            // SAFETY: Caller guarantees full `WAVEFORMATEXTENSIBLE` when `cbSize >= 22`.
+            let ext = unsafe { std::ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
             let sub = ext.SubFormat;
             if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
                 true
@@ -374,12 +400,12 @@ fn decode_interleaved_to_mono(
                 ]),
                 (false, 16) => {
                     let v = i16::from_le_bytes([bytes[s_off], bytes[s_off + 1]]);
-                    (v as f32) / 32_768.0
+                    f32::from(v) / 32_768.0
                 }
                 (false, 24) => {
-                    let b0 = bytes[s_off] as i32;
-                    let b1 = bytes[s_off + 1] as i32;
-                    let b2 = bytes[s_off + 2] as i8 as i32;
+                    let b0 = i32::from(bytes[s_off]);
+                    let b1 = i32::from(bytes[s_off + 1]);
+                    let b2 = i32::from(bytes[s_off + 2] as i8);
                     let v = b0 | (b1 << 8) | (b2 << 16);
                     (v as f32) / 8_388_608.0
                 }
@@ -401,14 +427,16 @@ fn decode_interleaved_to_mono(
 }
 
 struct LoopbackStream {
-    audio_client: IAudioClient,
+    // Drop the child capture service before stopping/releasing `audio_client`.
     capture_client: IAudioCaptureClient,
+    audio_client: IAudioClient,
     format: AudioSampleFormat,
     device_id: String,
 }
 
 impl Drop for LoopbackStream {
     fn drop(&mut self) {
+        // SAFETY: `audio_client` is still valid until field drop runs after `drop()`.
         unsafe {
             let _ = self.audio_client.Stop();
         }
@@ -417,6 +445,8 @@ impl Drop for LoopbackStream {
 
 fn open_loopback_stream(enumerator: &IMMDeviceEnumerator) -> Option<LoopbackStream> {
     let (device, device_id) = default_render_endpoint_and_id(enumerator)?;
+    // SAFETY: `device` is active on this MTA thread; `fmt_ptr` returned by `GetMixFormat`
+    // is checked for validity and freed unconditionally with `CoTaskMemFree` before `?`.
     unsafe {
         let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
         let fmt_ptr = audio_client.GetMixFormat().ok()?;
@@ -437,15 +467,15 @@ fn open_loopback_stream(enumerator: &IMMDeviceEnumerator) -> Option<LoopbackStre
                 .map(|()| fmt)
         });
 
-        CoTaskMemFree(Some(fmt_ptr as *const core::ffi::c_void));
+        CoTaskMemFree(Some(fmt_ptr.cast::<core::ffi::c_void>()));
         let format = init_res?;
 
         let capture_client: IAudioCaptureClient = audio_client.GetService().ok()?;
         audio_client.Start().ok()?;
 
         Some(LoopbackStream {
-            audio_client,
             capture_client,
+            audio_client,
             format,
             device_id,
         })
@@ -461,6 +491,7 @@ pub fn run_loopback_capture_loop(
     let Ok(_com) = ComGuard::new() else {
         return;
     };
+    // SAFETY: `ComGuard` initialized MTA COM on this thread before creating `MMDeviceEnumerator`.
     let Ok(enumerator) = (unsafe {
         CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
     }) else {
@@ -515,12 +546,11 @@ pub fn run_loopback_capture_loop(
         let mut device_invalidated = false;
 
         loop {
-            let packet_frames = match unsafe { active_stream.capture_client.GetNextPacketSize() } {
-                Ok(n) => n,
-                Err(_) => {
-                    device_invalidated = true;
-                    break;
-                }
+            // SAFETY: `active_stream` holds a started loopback `IAudioCaptureClient` on this thread.
+            let Ok(packet_frames) = (unsafe { active_stream.capture_client.GetNextPacketSize() })
+            else {
+                device_invalidated = true;
+                break;
             };
             if packet_frames == 0 {
                 break;
@@ -531,6 +561,8 @@ pub fn run_loopback_capture_loop(
             let mut frames_read = 0u32;
             let mut flags = 0u32;
 
+            // SAFETY: `GetBuffer` populates `data_ptr`, `frames_read`, and `flags` for one packet;
+            // we pair every successful `GetBuffer` with `ReleaseBuffer` below.
             let get_res = unsafe {
                 active_stream.capture_client.GetBuffer(
                     &mut data_ptr,
@@ -566,6 +598,7 @@ pub fn run_loopback_capture_loop(
                 analyzer.push_samples(&mono_scratch);
             }
 
+            // SAFETY: Releases the exact buffer acquired by `GetBuffer` above with `frames_read`.
             if unsafe { active_stream.capture_client.ReleaseBuffer(frames_read) }.is_err() {
                 device_invalidated = true;
                 break;
@@ -686,5 +719,76 @@ mod tests {
         decode_interleaved_to_mono(&raw, 1, fmt, &mut out);
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.125).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_wave_format_validates_alignment_and_rejects_bad_headers() {
+        let valid_float = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 384_000,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        // SAFETY: `valid_float` is a live stack-allocated `WAVEFORMATEX`.
+        let parsed = unsafe { parse_wave_format(&raw const valid_float) };
+        assert_eq!(
+            parsed,
+            Some(AudioSampleFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits_per_sample: 32,
+                is_float: true,
+            })
+        );
+
+        let zero_channels = WAVEFORMATEX {
+            nChannels: 0,
+            nBlockAlign: 0,
+            ..valid_float
+        };
+        // SAFETY: `zero_channels` is a live stack-allocated `WAVEFORMATEX`.
+        assert_eq!(unsafe { parse_wave_format(&raw const zero_channels) }, None);
+
+        let misaligned = WAVEFORMATEX {
+            nBlockAlign: 4,
+            ..valid_float
+        };
+        // SAFETY: `misaligned` is a live stack-allocated `WAVEFORMATEX`, and null is allowed by contract.
+        assert_eq!(unsafe { parse_wave_format(&raw const misaligned) }, None);
+        // SAFETY: Null pointer is explicitly handled by `parse_wave_format`.
+        assert_eq!(unsafe { parse_wave_format(std::ptr::null()) }, None);
+
+        let ext = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE_TAG,
+                nChannels: 2,
+                nSamplesPerSec: 44_100,
+                nAvgBytesPerSec: 264_600,
+                nBlockAlign: 6,
+                wBitsPerSample: 24,
+                cbSize: 22,
+            },
+            Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 24,
+            },
+            dwChannelMask: 3,
+            SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+        };
+        let ext_parsed = {
+            // SAFETY: `ext` is a full `WAVEFORMATEXTENSIBLE` on the stack with `cbSize == 22`.
+            unsafe { parse_wave_format(&raw const ext.Format) }
+        };
+        assert_eq!(
+            ext_parsed,
+            Some(AudioSampleFormat {
+                sample_rate: 44_100,
+                channels: 2,
+                bits_per_sample: 24,
+                is_float: false,
+            })
+        );
     }
 }

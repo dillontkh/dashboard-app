@@ -1,5 +1,7 @@
+//! Windows platform integrations: audio control, shell launching, PDH/DXGI telemetry, system tray, loopback FFT, and window behavior.
+
 pub mod audio;
-pub mod com;
+pub(crate) mod com;
 pub mod launcher;
 pub mod telemetry;
 pub mod tray;

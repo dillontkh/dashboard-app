@@ -1,3 +1,4 @@
+pub mod apple_switch;
 pub mod clock;
 pub mod color_picker;
 pub mod icons;
@@ -5,6 +6,7 @@ pub mod launcher;
 pub mod launcher_list;
 pub mod layout_editor;
 pub mod settings;
+pub(crate) mod slider;
 pub mod telemetry;
 pub mod transparency_slider;
 pub mod visualizer;
@@ -129,23 +131,23 @@ impl ColorField {
         }
     }
 
-    pub fn get_from(self, o: &ThemeOverrides) -> Option<&String> {
+    pub fn override_in(self, o: &ThemeOverrides) -> Option<&str> {
         match self {
-            ColorField::Accent => o.accent.as_ref(),
-            ColorField::AccentHover => o.accent_hover.as_ref(),
-            ColorField::AccentPressed => o.accent_pressed.as_ref(),
-            ColorField::AccentSecondary => o.accent_secondary.as_ref(),
-            ColorField::Background => o.background.as_ref(),
-            ColorField::Card => o.card.as_ref(),
-            ColorField::Elevated => o.elevated.as_ref(),
-            ColorField::Hover => o.hover.as_ref(),
-            ColorField::BorderSubtle => o.border_subtle.as_ref(),
-            ColorField::BorderStrong => o.border_strong.as_ref(),
-            ColorField::Text => o.text.as_ref(),
-            ColorField::TextSecondary => o.text_secondary.as_ref(),
-            ColorField::TextMuted => o.text_muted.as_ref(),
-            ColorField::Success => o.success.as_ref(),
-            ColorField::Danger => o.danger.as_ref(),
+            ColorField::Accent => o.accent.as_deref(),
+            ColorField::AccentHover => o.accent_hover.as_deref(),
+            ColorField::AccentPressed => o.accent_pressed.as_deref(),
+            ColorField::AccentSecondary => o.accent_secondary.as_deref(),
+            ColorField::Background => o.background.as_deref(),
+            ColorField::Card => o.card.as_deref(),
+            ColorField::Elevated => o.elevated.as_deref(),
+            ColorField::Hover => o.hover.as_deref(),
+            ColorField::BorderSubtle => o.border_subtle.as_deref(),
+            ColorField::BorderStrong => o.border_strong.as_deref(),
+            ColorField::Text => o.text.as_deref(),
+            ColorField::TextSecondary => o.text_secondary.as_deref(),
+            ColorField::TextMuted => o.text_muted.as_deref(),
+            ColorField::Success => o.success.as_deref(),
+            ColorField::Danger => o.danger.as_deref(),
         }
     }
 
@@ -220,6 +222,21 @@ impl ColorPickerState {
     }
 }
 
+/// Semantic severity for footer status banners in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerTone {
+    Info,
+    Success,
+    Error,
+}
+
+/// Borrowed status banner passed into `view_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusBannerRef<'a> {
+    pub tone: BannerTone,
+    pub text: &'a str,
+}
+
 /// Everything the settings window view needs, bundled so the view functions
 /// don't take a dozen parameters.
 pub struct SettingsViewCtx<'a> {
@@ -237,8 +254,9 @@ pub struct SettingsViewCtx<'a> {
     /// Shared probe target the Appearance tab writes its measured color-section
     /// bounds into (for the sticky picker pane).
     pub color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
+    pub advanced_colors_open: bool,
     pub config_path_str: &'a str,
-    pub status_banner: Option<&'a str>,
+    pub status_banner: Option<StatusBannerRef<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +264,7 @@ pub enum UiMessage {
     SetDisplayMode(DisplayMode),
     ToggleEditMode,
     ReloadConfig,
+    OpenConfigFolder,
     VolumeChanged(f32),
     VolumeDragEnded,
     ToggleMute,
@@ -293,6 +312,10 @@ pub enum UiMessage {
     ClearAppearanceField,
     /// Remove all overrides for the mode currently being edited.
     ResetAppearanceMode,
+    /// Expand or collapse the advanced palette tokens drawer in Appearance.
+    ToggleAdvancedColors,
+    /// Apply a preset accent hex color for the currently edited appearance mode.
+    SelectAccentPreset(&'static str),
     /// The Appearance tab's scrollable moved; keeps the picker pane pinned
     /// within the color section. Carries the scroll offset and the viewport's
     /// window-space top.
@@ -422,17 +445,15 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
 
         match event {
             Event::Mouse(mouse_evt) => match mouse_evt {
-                mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                mouse::Event::ButtonPressed(mouse::Button::Left)
+                    if !state.dragging_mouse && state.active_finger.is_none() =>
+                {
                     if let Some(pos) = cursor.position() {
                         if bounds.contains(pos) {
                             let now = Instant::now();
-                            if state
-                                .last_click_at
-                                .map(|prev| {
-                                    now.saturating_duration_since(prev) <= double_click_window
-                                })
-                                .unwrap_or(false)
-                            {
+                            if state.last_click_at.is_some_and(|prev| {
+                                now.saturating_duration_since(prev) <= double_click_window
+                            }) {
                                 state.last_click_at = None;
                                 state.dragging_mouse = false;
                                 state.last_pos = None;
@@ -463,14 +484,14 @@ impl canvas::Program<UiMessage, Theme, Renderer> for SplitHandleProgram {
                 _ => {}
             },
             Event::Touch(touch_evt) => match touch_evt {
-                touch::Event::FingerPressed { id, position } => {
+                touch::Event::FingerPressed { id, position }
+                    if !state.dragging_mouse && state.active_finger.is_none() =>
+                {
                     if bounds.contains(position) {
                         let now = Instant::now();
-                        if state
-                            .last_click_at
-                            .map(|prev| now.saturating_duration_since(prev) <= double_click_window)
-                            .unwrap_or(false)
-                        {
+                        if state.last_click_at.is_some_and(|prev| {
+                            now.saturating_duration_since(prev) <= double_click_window
+                        }) {
                             state.last_click_at = None;
                             state.active_finger = None;
                             state.last_pos = None;
@@ -926,14 +947,14 @@ pub fn view_dashboard(vm: DashboardViewModel<'_>) -> Element<'_, UiMessage> {
             let show_done = !first_widget_seen;
             first_widget_seen = true;
 
-            let portion = slot.height_weight.round().clamp(10.0, 1000.0) as u16;
+            let portion = sanitize_fill_portion(slot.height_weight);
             let widget_box = container(render_widget(&vm, slot.kind, show_done, palette))
                 .width(Length::Fill)
                 .height(Length::FillPortion(portion));
             col_stack = col_stack.push(widget_box);
         }
 
-        let col_portion = col_weight.round().clamp(10.0, 1000.0) as u16;
+        let col_portion = sanitize_fill_portion(*col_weight);
         main_row = main_row.push(
             container(col_stack)
                 .width(Length::FillPortion(col_portion))
@@ -952,6 +973,14 @@ pub fn view_dashboard(vm: DashboardViewModel<'_>) -> Element<'_, UiMessage> {
         .into()
 }
 
+fn sanitize_fill_portion(weight: f32) -> u16 {
+    if weight.is_finite() {
+        weight.round().clamp(10.0, 1000.0) as u16
+    } else {
+        100
+    }
+}
+
 pub fn view_settings(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
     settings::view(ctx)
 }
@@ -965,11 +994,11 @@ mod tests {
     fn color_field_set_get_and_effective_round_trip() {
         let mut o = ThemeOverrides::default();
         for field in ColorField::ALL {
-            assert!(field.get_from(&o).is_none());
+            assert!(field.override_in(&o).is_none());
             field.set_on(&mut o, Some("#123456".into()));
-            assert_eq!(field.get_from(&o).map(String::as_str), Some("#123456"));
+            assert_eq!(field.override_in(&o), Some("#123456"));
             field.set_on(&mut o, None);
-            assert!(field.get_from(&o).is_none());
+            assert!(field.override_in(&o).is_none());
         }
 
         // read_effective maps each field onto a distinct built-in palette entry.
@@ -1007,7 +1036,7 @@ mod tests {
             assert!(!field.description().is_empty());
         }
         let mut sorted = descriptions.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), descriptions.len());
     }

@@ -48,7 +48,7 @@ pub const HANDLE_WIDTH: f32 = 24.0;
 /// the drop glide can finish.
 pub const SETTLE_TICK: Duration = Duration::from_millis(300);
 
-const CARD_RADIUS: f32 = 16.0;
+const CARD_RADIUS: f32 = 12.0;
 /// Pointer travel (px) required before a handle press counts as a drag instead of a click.
 const DRAG_THRESHOLD: f32 = 4.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(140);
@@ -102,14 +102,42 @@ struct Drag {
     target: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerModality {
+    Mouse,
+    Touch(touch::Finger),
+}
+
+#[derive(Clone, Default)]
+enum PointerState {
+    #[default]
+    Idle,
+    Pressed {
+        index: usize,
+        modality: PointerModality,
+    },
+    Dragging {
+        drag: Drag,
+        modality: PointerModality,
+    },
+}
+
+impl PointerState {
+    fn drag(&self) -> Option<&Drag> {
+        match self {
+            Self::Dragging { drag, .. } => Some(drag),
+            Self::Idle | Self::Pressed { .. } => None,
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        matches!(self, Self::Dragging { .. })
+    }
+}
+
 #[derive(Default)]
 struct LauncherListState {
-    drag: Option<Drag>,
-    active_finger: Option<touch::Finger>,
-    /// Card that received a non-handle press and toggles if released over it, plus the
-    /// finger that pressed it (`None` for the mouse).
-    pressed: Option<usize>,
-    pressed_finger: Option<touch::Finger>,
+    pointer: PointerState,
     /// Vertical slide of each non-dragged card while dragging (parallel to `cards`).
     slides: Vec<Option<Slide>>,
     /// Slide of the gap placeholder's top edge while dragging.
@@ -225,29 +253,32 @@ impl<'a> LauncherList<'a> {
             .map_or(0.0, |card| card.bounds().height + self.spacing)
     }
 
+    /// Handles the mouse dragging/pressed card paths.
     fn begin_drag(
-        &self,
         state: &mut LauncherListState,
+        card_count: usize,
         layout: Layout<'_>,
         index: usize,
         pos: Point,
+        modality: PointerModality,
     ) {
         let grab = pos
             - layout
                 .children()
                 .nth(index)
                 .map_or(Point::ORIGIN, |card| card.bounds().position());
-        state.drag = Some(Drag {
-            index,
-            grab,
-            start: pos,
-            pos,
-            moved: false,
-            target: index,
-        });
-        state.pressed = None;
-        state.pressed_finger = None;
-        state.slides = vec![None; self.cards.len()];
+        state.pointer = PointerState::Dragging {
+            drag: Drag {
+                index,
+                grab,
+                start: pos,
+                pos,
+                moved: false,
+                target: index,
+            },
+            modality,
+        };
+        state.slides = vec![None; card_count];
         state.gap = None;
         state.last_auto_scroll = None;
     }
@@ -261,52 +292,53 @@ impl<'a> LauncherList<'a> {
         pos: Point,
         now: Instant,
     ) {
-        let Some(mut drag) = state.drag.clone() else {
+        let PointerState::Dragging { ref mut drag, .. } = state.pointer else {
             return;
         };
+        let drag_idx = drag.index;
         drag.pos = pos;
 
         if !drag.moved {
             if pos.distance(drag.start) < DRAG_THRESHOLD {
-                state.drag = Some(drag);
                 return;
             }
             drag.moved = true;
             // The card leaves its slot: a gap opens where it was.
             let own_top = layout
                 .children()
-                .nth(drag.index)
+                .nth(drag_idx)
                 .map_or(0.0, |card| card.bounds().y);
             state.gap = Some(Slide::new(own_top, own_top, now, SLIDE_DURATION));
         }
 
-        let target = self.drop_target(layout, drag.index, pos);
-        if target != drag.target {
-            drag.target = target;
-            let footprint = self.footprint(layout, drag.index);
+        let prev_target = drag.target;
+        let target = self.drop_target(layout, drag_idx, pos);
+        if target != prev_target {
+            if let PointerState::Dragging { ref mut drag, .. } = state.pointer {
+                drag.target = target;
+            }
+            let footprint = self.footprint(layout, drag_idx);
             let cards: Vec<Rectangle> = layout.children().map(|card| card.bounds()).collect();
 
             state.slides.resize(self.cards.len(), None);
             for (i, slide) in state.slides.iter_mut().enumerate() {
-                if i == drag.index {
+                if i == drag_idx {
                     continue;
                 }
                 let current = slide.as_ref().map_or(0.0, |s| s.at(now));
                 *slide = Some(Slide::new(
                     current,
-                    slide_target(i, drag.index, target, footprint),
+                    slide_target(i, drag_idx, target, footprint),
                     now,
                     SLIDE_DURATION,
                 ));
             }
             if let Some(gap) = &state.gap {
                 let from = gap.at(now);
-                let to = gap_top(&cards, drag.index, target).unwrap_or(from);
+                let to = gap_top(&cards, drag_idx, target).unwrap_or(from);
                 state.gap = Some(Slide::new(from, to, now, SLIDE_DURATION));
             }
         }
-
-        state.drag = Some(drag);
     }
 
     /// Drop: publish the move and remember where every card is drawn right now, so the
@@ -358,7 +390,7 @@ impl<'a> LauncherList<'a> {
         const EDGE_ZONE: f32 = 56.0;
         const MAX_SPEED: f32 = 640.0; // px per second at the very edge
 
-        let drag = state.drag.as_ref()?;
+        let drag = state.pointer.drag()?;
         if !drag.moved {
             return None;
         }
@@ -374,11 +406,11 @@ impl<'a> LauncherList<'a> {
         // 0..=1 because drags are tracked past the viewport bounds — without the
         // clamp, dragging far above/below the list would accelerate without bound.
         let speed = if drag.pos.y < viewport.y + EDGE_ZONE {
-            let factor = (1.0 - (drag.pos.y - viewport.y) / EDGE_ZONE).clamp(0.0, 1.0);
+            let factor = (1.0 - (drag.pos.y - viewport.y) / EDGE_ZONE).clamp(0.0_f32, 1.0_f32);
             -MAX_SPEED * factor
         } else if drag.pos.y > viewport.y + viewport.height - EDGE_ZONE {
-            let factor =
-                (1.0 - (viewport.y + viewport.height - drag.pos.y) / EDGE_ZONE).clamp(0.0, 1.0);
+            let factor = (1.0 - (viewport.y + viewport.height - drag.pos.y) / EDGE_ZONE)
+                .clamp(0.0_f32, 1.0_f32);
             MAX_SPEED * factor
         } else {
             return None;
@@ -394,8 +426,7 @@ impl<'a> LauncherList<'a> {
     }
 
     fn cancel_drag(&self, state: &mut LauncherListState, shell: &mut Shell<'_, UiMessage>) {
-        state.drag = None;
-        state.active_finger = None;
+        state.pointer = PointerState::Idle;
         state.slides.clear();
         state.gap = None;
         state.last_auto_scroll = None;
@@ -408,36 +439,22 @@ impl<'a> LauncherList<'a> {
         state: &mut LauncherListState,
         layout: Layout<'_>,
         pos: Point,
+        modality: PointerModality,
         shell: &mut Shell<'_, UiMessage>,
     ) -> bool {
         if let Some(index) = self.handle_at(layout, pos) {
-            self.begin_drag(state, layout, index, pos);
+            Self::begin_drag(state, self.cards.len(), layout, index, pos, modality);
             shell.publish(UiMessage::LauncherDragActive(true));
             true
         } else if let Some(index) = self.card_at(layout, pos) {
-            state.pressed = Some(index);
+            state.pointer = PointerState::Pressed { index, modality };
             true
         } else {
             false
         }
     }
 
-    /// Release of an armed toggle; only counts while the pointer is still over that card.
-    fn on_release(
-        &self,
-        state: &mut LauncherListState,
-        layout: Layout<'_>,
-        pos: Point,
-        shell: &mut Shell<'_, UiMessage>,
-    ) {
-        if let Some(index) = state.pressed.take() {
-            if self.card_at(layout, pos) == Some(index) {
-                shell.publish(UiMessage::ToggleLauncherExpanded(index));
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)] // mirrors `Widget::on_event`
+    #[expect(clippy::too_many_arguments, reason = "mirrors Widget::on_event")]
     fn forward_event(
         &mut self,
         tree: &mut Tree,
@@ -468,7 +485,7 @@ impl<'a> LauncherList<'a> {
             .fold(Status::Ignored, Status::merge)
     }
 
-    #[allow(clippy::too_many_arguments)] // mirrors `Widget::draw`
+    #[expect(clippy::too_many_arguments, reason = "mirrors Widget::draw")]
     fn draw_card(
         &self,
         child: &Element<'a, UiMessage>,
@@ -492,6 +509,171 @@ impl<'a> LauncherList<'a> {
                 .as_widget()
                 .draw(tree, renderer, theme, style, layout, cursor, viewport);
         }
+    }
+    /// Handles `LauncherList`'s own mouse, touch, unfocus, and auto-scroll
+    /// events after child widgets have had first pick.
+    fn handle_own_event(
+        &self,
+        state: &mut LauncherListState,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, UiMessage>,
+        viewport: &Rectangle,
+    ) -> Status {
+        let now = Instant::now();
+        // Scroll translation, derived fresh from the layout/viewport the
+        // scrollable hands us: content viewport origin minus content bounds
+        // origin is exactly the scroll offset for this padding-less
+        // scrollable (the same derivation `auto_scroll_step` relies on).
+        // Deriving per event means touch drags track correctly with no
+        // preceding mouse move, and wheel/scrollbar/auto scrolls cannot
+        // leave a stale learned value behind.
+        let translation = scroll_translation(viewport, layout.bounds());
+        // All pointer positions are kept in content coordinates (the same frame as the
+        // card layouts). The scrollable hands us an already-translated cursor when the
+        // mouse is over it; raw event positions are window coordinates and need the
+        // scroll offset applied.
+        let cursor_pos = |cursor: mouse::Cursor| cursor.position();
+        let window_pos = |pos: Point| pos + translation;
+
+        match event {
+            Event::Window(window::Event::Unfocused) => match std::mem::take(&mut state.pointer) {
+                PointerState::Dragging { .. } => {
+                    self.cancel_drag(state, shell);
+                    return Status::Captured;
+                }
+                PointerState::Pressed { .. } | PointerState::Idle => {}
+            },
+            Event::Mouse(mouse_evt) => match mouse_evt {
+                mouse::Event::ButtonPressed(mouse::Button::Left)
+                    if matches!(state.pointer, PointerState::Idle) =>
+                {
+                    if let Some(pos) = cursor_pos(cursor) {
+                        if self.on_press(state, layout, pos, PointerModality::Mouse, shell) {
+                            return Status::Captured;
+                        }
+                    }
+                }
+                mouse::Event::CursorMoved { position }
+                    if matches!(
+                        state.pointer,
+                        PointerState::Dragging {
+                            modality: PointerModality::Mouse,
+                            ..
+                        }
+                    ) =>
+                {
+                    let pos = cursor_pos(cursor).unwrap_or_else(|| window_pos(position));
+                    self.drag_move(state, layout, pos, now);
+                    return Status::Captured;
+                }
+                mouse::Event::ButtonReleased(mouse::Button::Left) => match state.pointer.clone() {
+                    PointerState::Dragging {
+                        drag,
+                        modality: PointerModality::Mouse,
+                    } => {
+                        state.pointer = PointerState::Idle;
+                        self.finish_drag(state, layout, drag, now, shell);
+                        return Status::Captured;
+                    }
+                    PointerState::Pressed {
+                        index,
+                        modality: PointerModality::Mouse,
+                    } => {
+                        state.pointer = PointerState::Idle;
+                        if let Some(pos) = cursor_pos(cursor) {
+                            if self.card_at(layout, pos) == Some(index) {
+                                shell.publish(UiMessage::ToggleLauncherExpanded(index));
+                            }
+                        }
+                        return Status::Captured;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            },
+            Event::Window(window::Event::RedrawRequested(_)) if state.pointer.is_dragging() => {
+                if let Some(delta) = self.auto_scroll_step(state, layout, viewport, now) {
+                    // The pointer stays put on screen, so in content coordinates it has
+                    // moved by the scroll delta; keep the drag (and slides) in sync.
+                    if let Some(drag) = state.pointer.drag() {
+                        let pos = Point::new(drag.pos.x, drag.pos.y + delta);
+                        self.drag_move(state, layout, pos, now);
+                    }
+                    shell.publish(UiMessage::LauncherListScrollTo(
+                        (viewport.y - layout.bounds().y).max(0.0) + delta,
+                    ));
+                    return Status::Captured;
+                }
+            }
+            Event::Touch(touch_evt) => match touch_evt {
+                touch::Event::FingerPressed { id, position }
+                    if matches!(state.pointer, PointerState::Idle) =>
+                {
+                    let pos = window_pos(position);
+                    if self.on_press(state, layout, pos, PointerModality::Touch(id), shell) {
+                        return Status::Captured;
+                    }
+                }
+                touch::Event::FingerMoved { id, position }
+                    if matches!(
+                        state.pointer,
+                        PointerState::Dragging {
+                            modality: PointerModality::Touch(active),
+                            ..
+                        } if active == id
+                    ) =>
+                {
+                    let pos = window_pos(position);
+                    self.drag_move(state, layout, pos, now);
+                    return Status::Captured;
+                }
+                touch::Event::FingerLifted { id, position } => match state.pointer.clone() {
+                    PointerState::Dragging {
+                        drag,
+                        modality: PointerModality::Touch(active),
+                    } if active == id => {
+                        state.pointer = PointerState::Idle;
+                        self.finish_drag(state, layout, drag, now, shell);
+                        return Status::Captured;
+                    }
+                    PointerState::Pressed {
+                        index,
+                        modality: PointerModality::Touch(active),
+                    } if active == id => {
+                        state.pointer = PointerState::Idle;
+                        let pos = window_pos(position);
+                        if self.card_at(layout, pos) == Some(index) {
+                            shell.publish(UiMessage::ToggleLauncherExpanded(index));
+                        }
+                        return Status::Captured;
+                    }
+                    _ => {}
+                },
+                touch::Event::FingerLost { id, .. } => match state.pointer {
+                    PointerState::Dragging {
+                        modality: PointerModality::Touch(active),
+                        ..
+                    } if active == id => {
+                        self.cancel_drag(state, shell);
+                        return Status::Captured;
+                    }
+                    PointerState::Pressed {
+                        modality: PointerModality::Touch(active),
+                        ..
+                    } if active == id => {
+                        state.pointer = PointerState::Idle;
+                        return Status::Captured;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+
+        Status::Ignored
     }
 }
 
@@ -572,25 +754,6 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
     ) -> Status {
         let now = Instant::now();
 
-        // Scroll translation, derived fresh from the layout/viewport the
-        // scrollable hands us: content viewport origin minus content bounds
-        // origin is exactly the scroll offset for this padding-less
-        // scrollable (the same derivation `auto_scroll_step` relies on).
-        // Deriving per event means touch drags track correctly with no
-        // preceding mouse move, and wheel/scrollbar/auto scrolls cannot
-        // leave a stale learned value behind.
-        let translation = scroll_translation(viewport, layout.bounds());
-        if let Event::Mouse(mouse::Event::CursorMoved { position }) = &event {
-            if let Some(p) = cursor.position() {
-                let learned = p - *position;
-                debug_assert!(
-                    (learned.x - translation.x).abs() < 1.0
-                        && (learned.y - translation.y).abs() < 1.0,
-                    "derived scroll translation {translation:?} != mouse-learned {learned:?}"
-                );
-            }
-        }
-
         // Drop finished glide bookkeeping once it can no longer be visible.
         if tree
             .state
@@ -609,8 +772,8 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
         let dragging = tree
             .state
             .downcast_ref::<LauncherListState>()
-            .drag
-            .is_some();
+            .pointer
+            .is_dragging();
         if !dragging || matches!(event, Event::Keyboard(_)) {
             let status = self.forward_event(
                 tree,
@@ -623,116 +786,39 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
                 viewport,
             );
             if status == Status::Captured {
+                // Even if a child consumed the release/unfocus, do not leave a pressed card armed.
+                let state = tree.state.downcast_mut::<LauncherListState>();
+                match (&event, &state.pointer) {
+                    (Event::Window(window::Event::Unfocused), PointerState::Pressed { .. })
+                    | (
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                        PointerState::Pressed {
+                            modality: PointerModality::Mouse,
+                            ..
+                        },
+                    ) => {
+                        state.pointer = PointerState::Idle;
+                    }
+                    (
+                        Event::Touch(
+                            touch::Event::FingerLifted { id, .. }
+                            | touch::Event::FingerLost { id, .. },
+                        ),
+                        PointerState::Pressed {
+                            modality: PointerModality::Touch(active),
+                            ..
+                        },
+                    ) if *id == *active => {
+                        state.pointer = PointerState::Idle;
+                    }
+                    _ => {}
+                }
                 return status;
             }
         }
 
         let state = tree.state.downcast_mut::<LauncherListState>();
-        // All pointer positions are kept in content coordinates (the same frame as the
-        // card layouts). The scrollable hands us an already-translated cursor when the
-        // mouse is over it; raw event positions are window coordinates and need the
-        // scroll offset applied.
-        let cursor_pos = |cursor: mouse::Cursor| cursor.position();
-        let window_pos = |pos: Point| pos + translation;
-
-        match event {
-            Event::Window(window::Event::Unfocused) => {
-                state.pressed = None;
-                state.pressed_finger = None;
-                if state.drag.take().is_some() {
-                    self.cancel_drag(state, shell);
-                    return Status::Captured;
-                }
-            }
-            Event::Mouse(mouse_evt) => match mouse_evt {
-                mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                    if let Some(pos) = cursor_pos(cursor) {
-                        if self.on_press(state, layout, pos, shell) {
-                            return Status::Captured;
-                        }
-                    }
-                }
-                mouse::Event::CursorMoved { position } => {
-                    if state.drag.is_some() {
-                        let pos = cursor_pos(cursor).unwrap_or_else(|| window_pos(position));
-                        self.drag_move(state, layout, pos, now);
-                        return Status::Captured;
-                    }
-                }
-                mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                    if let Some(drag) = state.drag.take() {
-                        self.finish_drag(state, layout, drag, now, shell);
-                        return Status::Captured;
-                    }
-                    if state.pressed.is_some() {
-                        if let Some(pos) = cursor_pos(cursor) {
-                            self.on_release(state, layout, pos, shell);
-                        } else {
-                            state.pressed = None;
-                        }
-                        return Status::Captured;
-                    }
-                }
-                _ => {}
-            },
-            Event::Window(window::Event::RedrawRequested(_)) if state.drag.is_some() => {
-                if let Some(delta) = self.auto_scroll_step(state, layout, viewport, now) {
-                    // The pointer stays put on screen, so in content coordinates it has
-                    // moved by the scroll delta; keep the drag (and slides) in sync.
-                    if let Some(drag) = state.drag.as_ref() {
-                        let pos = Point::new(drag.pos.x, drag.pos.y + delta);
-                        self.drag_move(state, layout, pos, now);
-                    }
-                    shell.publish(UiMessage::LauncherListScrollTo(
-                        (viewport.y - layout.bounds().y).max(0.0) + delta,
-                    ));
-                    return Status::Captured;
-                }
-            }
-            Event::Touch(touch_evt) => match touch_evt {
-                touch::Event::FingerPressed { id, position } => {
-                    let pos = window_pos(position);
-                    if self.on_press(state, layout, pos, shell) {
-                        if state.drag.is_some() {
-                            state.active_finger = Some(id);
-                        } else {
-                            state.pressed_finger = Some(id);
-                        }
-                        return Status::Captured;
-                    }
-                }
-                touch::Event::FingerMoved { id, position } if state.active_finger == Some(id) => {
-                    let pos = window_pos(position);
-                    self.drag_move(state, layout, pos, now);
-                    return Status::Captured;
-                }
-                touch::Event::FingerLifted { id, position }
-                    if state.active_finger == Some(id) || state.pressed_finger == Some(id) =>
-                {
-                    if let Some(drag) = state.drag.take() {
-                        self.finish_drag(state, layout, drag, now, shell);
-                    } else {
-                        self.on_release(state, layout, window_pos(position), shell);
-                    }
-                    state.pressed_finger = None;
-                    return Status::Captured;
-                }
-                touch::Event::FingerLost { id, .. }
-                    if state.active_finger == Some(id) || state.pressed_finger == Some(id) =>
-                {
-                    state.pressed = None;
-                    state.pressed_finger = None;
-                    if state.drag.take().is_some() {
-                        self.cancel_drag(state, shell);
-                    }
-                    return Status::Captured;
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-
-        Status::Ignored
+        self.handle_own_event(state, event, layout, cursor, shell, viewport)
     }
 
     fn mouse_interaction(
@@ -744,7 +830,7 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<LauncherListState>();
-        if state.drag.is_some() {
+        if state.pointer.is_dragging() {
             return mouse::Interaction::Grabbing;
         }
 
@@ -780,13 +866,12 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
-        widget_theme: &Theme,
+        theme: &Theme,
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let theme = widget_theme;
         let state = tree.state.downcast_ref::<LauncherListState>();
         let now = Instant::now();
         let cards: Vec<Rectangle> = layout.children().map(|card| card.bounds()).collect();
@@ -796,7 +881,7 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
         let mut offsets = vec![0.0; self.cards.len()];
         let mut floating: Option<(usize, f32, f32, f32)> = None;
 
-        if let Some(drag) = &state.drag {
+        if let Some(drag) = state.pointer.drag() {
             if drag.moved {
                 for (i, slide) in state.slides.iter().enumerate() {
                     if let Some(slide) = slide {
@@ -833,11 +918,11 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
                 }
             }
         } else if let Some(settle_at) = state.settle_at {
+            let glide = Slide::new(0.0, 1.0, settle_at, SETTLE_DURATION).at(now);
             let (mut settle_dx, mut settle_lift) = (0.0, 0.0);
             for (i, id) in self.ids.iter().enumerate() {
                 if let (Some(card), Some(offset)) = (cards.get(i), offsets.get_mut(i)) {
                     if let Some(&(_, at)) = state.settle.iter().find(|(sid, _)| sid == id) {
-                        let glide = Slide::new(0.0, 1.0, settle_at, SETTLE_DURATION).at(now);
                         *offset = (at.y - card.y) * (1.0 - glide);
                         if Some(id) == state.settle_top.as_ref() {
                             // Shadow fades as the dropped card settles into its slot.
@@ -848,17 +933,19 @@ impl Widget<UiMessage, Theme, Renderer> for LauncherList<'_> {
                 }
             }
             if let Some(top_id) = &state.settle_top {
-                floating = self
-                    .ids
-                    .iter()
-                    .position(|id| id == top_id)
-                    .filter(|i| offsets[*i].abs() > 0.05 || settle_dx.abs() > 0.05)
-                    .map(|i| (i, settle_dx, offsets[i], settle_lift));
+                floating = self.ids.iter().position(|id| id == top_id).and_then(|i| {
+                    let dy = offsets.get(i).copied()?;
+                    if dy.abs() > 0.05 || settle_dx.abs() > 0.05 {
+                        Some((i, settle_dx, dy, settle_lift))
+                    } else {
+                        None
+                    }
+                });
             }
         }
 
         // Hover affordances: a lit handle to drag, an outlined card to toggle.
-        if state.drag.is_none() {
+        if !state.pointer.is_dragging() {
             if let Some(pos) = cursor.position() {
                 if let Some(index) = self.handle_at(layout, pos) {
                     // handle_at returns an index over the same layout children,
@@ -1211,18 +1298,25 @@ mod tests {
         let mut state = LauncherListState::default();
         let t0 = Instant::now();
 
-        list.begin_drag(&mut state, layout, 1, Point::new(275.0, 232.0));
-        assert_eq!(state.drag.as_ref().map(|d| d.index), Some(1));
+        LauncherList::begin_drag(
+            &mut state,
+            list.cards.len(),
+            layout,
+            1,
+            Point::new(275.0, 232.0),
+            PointerModality::Mouse,
+        );
+        assert_eq!(state.pointer.drag().map(|d| d.index), Some(1));
 
         list.drag_move(&mut state, layout, Point::new(277.0, 234.0), t0);
         assert!(
-            !state.drag.as_ref().unwrap().moved,
+            !state.pointer.drag().unwrap().moved,
             "jitter keeps the card in place"
         );
         assert!(state.gap.is_none(), "nothing has been lifted yet");
 
         list.drag_move(&mut state, layout, Point::new(277.0, 420.0), t0);
-        let drag = state.drag.as_ref().unwrap();
+        let drag = state.pointer.drag().unwrap();
         assert!(drag.moved);
         assert_eq!(
             drag.target, 2,
@@ -1250,5 +1344,140 @@ mod tests {
             scroll_translation(&viewport, bounds),
             Vector::new(0.0, 250.0)
         );
+    }
+
+    #[test]
+    fn batched_cursor_moved_does_not_panic_when_cursor_is_ahead() {
+        let node = layout();
+        let card = || iced::widget::text("card").into();
+        let list = LauncherList::new(
+            vec![card(), card(), card()],
+            vec!["a".into(), "b".into(), "c".into()],
+            SPACING,
+            theme::palette(ThemeMode::Dark),
+        );
+        let layout = Layout::new(&node);
+        let bounds = layout.bounds();
+        let viewport = bounds;
+        let mut state = LauncherListState::default();
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        // Simulate iced_winit batching two CursorMoved events in one frame:
+        // the event carries an earlier position while `cursor` already holds
+        // the latest position (+1.6px in x).
+        let earlier = Point::new(275.0, 232.0);
+        let latest = mouse::Cursor::Available(Point::new(276.6, 232.0));
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Mouse(mouse::Event::CursorMoved { position: earlier }),
+            layout,
+            latest,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(status, Status::Ignored);
+
+        // Same batching while dragging: uses `latest` without panicking, and
+        // falls back to `position + translation` when the cursor leaves the
+        // scrollable (`Unavailable`).
+        LauncherList::begin_drag(
+            &mut state,
+            list.cards.len(),
+            layout,
+            1,
+            earlier,
+            PointerModality::Mouse,
+        );
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Mouse(mouse::Event::CursorMoved { position: earlier }),
+            layout,
+            latest,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(status, Status::Captured);
+        assert_eq!(state.pointer.drag().map(|d| d.pos), latest.position());
+
+        let scrolled_viewport = Rectangle {
+            y: bounds.y + 120.0,
+            ..bounds
+        };
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Mouse(mouse::Event::CursorMoved { position: earlier }),
+            layout,
+            mouse::Cursor::Unavailable,
+            &mut shell,
+            &scrolled_viewport,
+        );
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            state.pointer.drag().map(|d| d.pos),
+            Some(Point::new(earlier.x, earlier.y + 120.0))
+        );
+    }
+
+    #[test]
+    fn mouse_and_touch_modalities_are_mutually_exclusive() {
+        let node = layout();
+        let list = list();
+        let layout = Layout::new(&node);
+        let viewport = layout.bounds();
+        let mut state = LauncherListState::default();
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+
+        // Start a touch drag on handle 0.
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::new(275.0, 120.0),
+            }),
+            layout,
+            mouse::Cursor::Unavailable,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(status, Status::Captured);
+        assert!(matches!(
+            state.pointer,
+            PointerState::Dragging {
+                modality: PointerModality::Touch(touch::Finger(1)),
+                ..
+            }
+        ));
+
+        // Second finger or stray mouse release must NOT disturb finger 1's drag.
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(2),
+                position: Point::new(300.0, 240.0),
+            }),
+            layout,
+            mouse::Cursor::Unavailable,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(status, Status::Ignored);
+        let status = list.handle_own_event(
+            &mut state,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            layout,
+            mouse::Cursor::Unavailable,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(status, Status::Ignored);
+        assert!(matches!(
+            state.pointer,
+            PointerState::Dragging {
+                modality: PointerModality::Touch(touch::Finger(1)),
+                ..
+            }
+        ));
     }
 }

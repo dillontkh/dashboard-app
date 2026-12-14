@@ -1,6 +1,9 @@
+//! Windows system tray icon and context menu integration.
+
 use crate::config::DisplayMode;
 use crate::types::TrayCommand;
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tray_icon::menu::{
@@ -9,6 +12,8 @@ use tray_icon::menu::{
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const ICON_SIZE: u32 = 32;
+/// Squared corner-distance threshold (~5.3px circle radius) for anti-aliased rounded 32x32 card corners.
+const CORNER_MASK_RADIUS_SQ: usize = 28;
 
 struct TrayIds {
     open_settings_id: MenuId,
@@ -55,7 +60,7 @@ pub fn generate_tray_icon_rgba() -> Vec<u8> {
                 0
             };
 
-            if dx * dx + dy * dy > 28 {
+            if dx * dx + dy * dy > CORNER_MASK_RADIUS_SQ {
                 // Transparent outside corner
                 continue;
             }
@@ -223,10 +228,21 @@ impl TrayManager {
     }
 
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
-        let Ok(mut guard) = self.queue.lock() else {
-            return Vec::new();
-        };
+        let mut guard = self.queue.lock().expect("tray command mutex poisoned");
         guard.drain(..).collect()
+    }
+}
+
+impl Drop for TrayManager {
+    fn drop(&mut self) {
+        TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    }
+}
+
+impl fmt::Debug for TrayManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrayManager").finish_non_exhaustive()
     }
 }
 

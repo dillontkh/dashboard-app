@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, LineCap, Path, Stroke};
@@ -7,14 +9,53 @@ use iced::{Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Th
 use crate::theme::{self, AppPalette};
 use crate::types::TelemetrySnapshot;
 
+#[derive(Debug, PartialEq)]
+struct CacheKey {
+    cpu_bits: u32,
+    gpu_bits: u32,
+    gpu_available: bool,
+    horizontal: bool,
+    gap_bits: u32,
+    accent_blue: [u32; 4],
+    accent_indigo: [u32; 4],
+    text_primary: [u32; 4],
+    text_muted: [u32; 4],
+    border_strong: [u32; 4],
+    is_dark: bool,
+}
+
+fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+impl CacheKey {
+    fn from_program(p: &DualGaugeProgram<'_>) -> Self {
+        Self {
+            cpu_bits: p.cpu_percent.to_bits(),
+            gpu_bits: p.gpu_percent.to_bits(),
+            gpu_available: p.gpu_available,
+            horizontal: p.horizontal,
+            gap_bits: p.gap.to_bits(),
+            accent_blue: color_bits(p.palette.accent_blue),
+            accent_indigo: color_bits(p.palette.accent_indigo),
+            text_primary: color_bits(p.palette.text_primary),
+            text_muted: color_bits(p.palette.text_muted),
+            border_strong: color_bits(p.palette.border_strong),
+            is_dark: p.palette.is_dark,
+        }
+    }
+}
+
 pub struct TelemetryCaches {
     pub combined: canvas::Cache,
+    last_key: Mutex<Option<CacheKey>>,
 }
 
 impl Default for TelemetryCaches {
     fn default() -> Self {
         Self {
             combined: canvas::Cache::new(),
+            last_key: Mutex::new(None),
         }
     }
 }
@@ -22,11 +63,25 @@ impl Default for TelemetryCaches {
 impl TelemetryCaches {
     pub fn clear(&self) {
         self.combined.clear();
+        if let Ok(mut key) = self.last_key.lock() {
+            *key = None;
+        }
+    }
+
+    fn sync_key(&self, key: CacheKey) {
+        let mut last = self
+            .last_key
+            .lock()
+            .expect("telemetry cache key mutex poisoned");
+        if last.as_ref() != Some(&key) {
+            self.combined.clear();
+            *last = Some(key);
+        }
     }
 }
 
 struct DualGaugeProgram<'a> {
-    cache: &'a canvas::Cache,
+    caches: &'a TelemetryCaches,
     cpu_percent: f32,
     gpu_percent: f32,
     gpu_available: bool,
@@ -35,7 +90,10 @@ struct DualGaugeProgram<'a> {
     palette: AppPalette,
 }
 
-#[allow(clippy::too_many_arguments)] // canvas helper: frame+geometry+palette would be a struct
+#[expect(
+    clippy::too_many_arguments,
+    reason = "canvas draw helper passes layout geometry inline"
+)]
 fn draw_single_gauge(
     frame: &mut canvas::Frame,
     origin: Point,
@@ -70,8 +128,14 @@ fn draw_single_gauge(
             .with_line_cap(LineCap::Round),
     );
 
-    if available {
-        let clamped = percent.clamp(0.0, 100.0) / 100.0;
+    let finite_pct = if available && percent.is_finite() {
+        Some(percent.clamp(0.0, 100.0))
+    } else {
+        None
+    };
+
+    if let Some(pct) = finite_pct {
+        let clamped = pct / 100.0;
         if clamped > 0.005 {
             let value_end = start_rad + sweep_rad * clamped;
 
@@ -112,10 +176,9 @@ fn draw_single_gauge(
         }
     }
 
-    let value_text = if available {
-        format!("{:.0}%", percent.clamp(0.0, 100.0))
-    } else {
-        "N/A".to_string()
+    let value_text = match finite_pct {
+        Some(pct) => format!("{pct:.0}%"),
+        None => "N/A".to_string(),
     };
     let value_color = if available {
         palette.text_primary
@@ -159,7 +222,8 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for DualGaugeProgram<'_>
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+        self.caches.sync_key(CacheKey::from_program(self));
+        let geom = self.caches.combined.draw(renderer, bounds.size(), |frame| {
             let size = bounds.size();
             if self.horizontal {
                 let cell_w = ((size.width - self.gap) * 0.5).max(20.0);
@@ -232,7 +296,7 @@ pub fn view<'a, Message: 'a>(
         let header_size = (17.0 * s).round().clamp(11.0, 22.0);
 
         let gauges = Canvas::new(DualGaugeProgram {
-            cache: &caches.combined,
+            caches,
             cpu_percent,
             gpu_percent,
             gpu_available,
@@ -269,4 +333,37 @@ pub fn view<'a, Message: 'a>(
             .into()
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThemeMode;
+
+    #[test]
+    fn telemetry_caches_invalidate_when_palette_changes() {
+        let caches = TelemetryCaches::default();
+        let dark = theme::palette(ThemeMode::Dark);
+        let light = theme::palette(ThemeMode::Light);
+
+        let p1 = DualGaugeProgram {
+            caches: &caches,
+            cpu_percent: 25.0,
+            gpu_percent: 10.0,
+            gpu_available: true,
+            horizontal: true,
+            gap: 10.0,
+            palette: dark,
+        };
+        caches.sync_key(CacheKey::from_program(&p1));
+        assert!(caches.last_key.lock().unwrap().is_some());
+
+        let p2 = DualGaugeProgram {
+            palette: light,
+            ..p1
+        };
+        let k2 = CacheKey::from_program(&p2);
+        assert_ne!(caches.last_key.lock().unwrap().as_ref(), Some(&k2));
+        caches.sync_key(k2);
+    }
 }

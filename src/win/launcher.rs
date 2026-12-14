@@ -1,11 +1,13 @@
+//! Windows application, URL, and command launcher validation and execution.
+
+use super::com::StaGuard;
 use crate::config::{LauncherItem, LauncherKind};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Validates a launcher item's target and arguments before execution.
 pub fn validate_launcher_item(item: &LauncherItem) -> Result<(), String> {
@@ -13,15 +15,18 @@ pub fn validate_launcher_item(item: &LauncherItem) -> Result<(), String> {
     if target.is_empty() {
         return Err(format!("Launcher '{}' has an empty target", item.label));
     }
-    if target.contains('\0') {
+    if target.contains(['\0', '\r', '\n']) {
         return Err(format!(
-            "Launcher '{}' target contains NUL byte",
+            "Launcher '{}' target contains invalid control character",
             item.label
         ));
     }
     if let Some(args) = &item.args {
-        if args.contains('\0') {
-            return Err(format!("Launcher '{}' args contain NUL byte", item.label));
+        if args.contains(['\0', '\r', '\n']) {
+            return Err(format!(
+                "Launcher '{}' args contain invalid control character",
+                item.label
+            ));
         }
     }
 
@@ -45,13 +50,17 @@ pub fn validate_launcher_item(item: &LauncherItem) -> Result<(), String> {
 }
 
 fn shell_execute_open(target: &str, args: Option<&str>) -> Result<(), String> {
+    // Microsoft docs recommend initializing STA COM before ShellExecuteW because
+    // shell extensions and protocol handlers may activate COM objects.
+    let _sta = StaGuard::acquire().ok();
     let wide_target = HSTRING::from(target);
     let wide_args = args.map(HSTRING::from);
     let params_pcwstr = wide_args
         .as_ref()
-        .map(|s| PCWSTR::from_raw(s.as_ptr()))
-        .unwrap_or_else(PCWSTR::null);
+        .map_or_else(PCWSTR::null, |s| PCWSTR::from_raw(s.as_ptr()));
 
+    // SAFETY: `wide_target` and `wide_args` stay alive across `ShellExecuteW`, providing valid
+    // NUL-terminated UTF-16 pointers (`open` verb is a static wide literal).
     let instance = unsafe {
         ShellExecuteW(
             None,
@@ -64,9 +73,10 @@ fn shell_execute_open(target: &str, args: Option<&str>) -> Result<(), String> {
     };
 
     if (instance.0 as isize) <= 32 {
+        let os_err = windows::core::Error::from_win32();
         Err(format!(
-            "ShellExecuteW failed for '{}' (code {})",
-            target, instance.0 as isize
+            "ShellExecuteW failed for '{}' (code {}, {})",
+            target, instance.0 as isize, os_err
         ))
     } else {
         Ok(())
@@ -91,8 +101,9 @@ pub fn execute_launcher(item: &LauncherItem) -> Result<(), String> {
                 None => target.to_string(),
             };
             Command::new("cmd.exe")
-                .args(["/C", &full_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
+                .arg("/C")
+                .raw_arg(&full_cmd)
+                .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Failed to spawn command '{}': {e}", item.label))
@@ -135,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_invalid_url_and_nul() {
+    fn rejects_empty_invalid_url_and_control_chars() {
         assert!(validate_launcher_item(&make_item(LauncherKind::App, "   ", None)).is_err());
         assert!(
             validate_launcher_item(&make_item(LauncherKind::Url, "ftp://bad.host", None)).is_err()
@@ -146,6 +157,14 @@ mod tests {
         );
         assert!(
             validate_launcher_item(&make_item(LauncherKind::Command, "echo\0bad", None)).is_err()
+        );
+        assert!(
+            validate_launcher_item(&make_item(LauncherKind::Command, "echo\r\nwhoami", None))
+                .is_err()
+        );
+        assert!(
+            validate_launcher_item(&make_item(LauncherKind::App, "wt.exe", Some("--help\n")))
+                .is_err()
         );
     }
 }

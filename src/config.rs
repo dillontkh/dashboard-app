@@ -161,7 +161,7 @@ impl Default for DashboardLayout {
 }
 
 impl DashboardLayout {
-    /// Ensures all 4 widgets exist once, column indices are dense `0..cols`,
+    /// Ensures all 5 widgets exist once, column indices are dense `0..cols`,
     /// `order` indices are `0..rows`, and weights stay positive.
     pub fn normalize(&mut self) {
         let mut seen = HashSet::new();
@@ -169,7 +169,12 @@ impl DashboardLayout {
 
         for kind in WidgetKind::ALL {
             if !seen.contains(&kind) {
-                let next_col = self.widgets.iter().map(|w| w.column + 1).max().unwrap_or(0);
+                let next_col = self
+                    .widgets
+                    .iter()
+                    .map(|w| w.column.saturating_add(1))
+                    .max()
+                    .unwrap_or(0);
                 self.widgets.push(WidgetSlot {
                     kind,
                     column: next_col,
@@ -331,7 +336,7 @@ impl DashboardLayout {
     }
 
     pub fn resize_columns(&mut self, left_col: usize, delta_weight: f32) {
-        if left_col + 1 >= self.column_weights.len() || !delta_weight.is_finite() {
+        if left_col.saturating_add(1) >= self.column_weights.len() || !delta_weight.is_finite() {
             return;
         }
         let total_sum: f32 = self.column_weights.iter().sum();
@@ -361,7 +366,7 @@ impl DashboardLayout {
             .collect();
         indices.sort_by_key(|&i| self.widgets[i].order);
 
-        if top_row + 1 >= indices.len() {
+        if top_row.saturating_add(1) >= indices.len() {
             return;
         }
 
@@ -746,6 +751,22 @@ impl Default for AppConfig {
     }
 }
 
+fn sanitize_transparency(value: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
+fn sanitize_dim(value: f32, default: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.min(MAX_WINDOW_DIMENSION)
+    } else {
+        default
+    }
+}
+
 impl AppConfig {
     pub fn migrate_and_normalize(&mut self) -> bool {
         // A config from a newer binary: load the fields we know, apply no
@@ -815,13 +836,6 @@ impl AppConfig {
         // Clamp hand-edited transparency values into range; report the change
         // so the normalized values are persisted. `clamp(NaN)` is NaN, so
         // non-finite values (hand-edited `nan` in TOML) fall back to defaults.
-        fn sanitize_transparency(value: f32, default: f32) -> f32 {
-            if value.is_finite() {
-                value.clamp(0.0, 1.0)
-            } else {
-                default
-            }
-        }
         let bg = sanitize_transparency(
             self.background_transparency,
             default_background_transparency(),
@@ -844,13 +858,6 @@ impl AppConfig {
         }
         // Window sizes: non-finite or non-positive hand-edits fall back to the
         // struct defaults; finite-huge values are clamped to a sane ceiling.
-        fn sanitize_dim(value: f32, default: f32) -> f32 {
-            if value.is_finite() && value > 0.0 {
-                value.min(MAX_WINDOW_DIMENSION)
-            } else {
-                default
-            }
-        }
         let dims = [
             (
                 sanitize_dim(self.window.width, default_width()),
@@ -955,17 +962,26 @@ pub fn hash_config_content(content: &str) -> u64 {
 pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u64>) {
     let path = config_path();
     if path.exists() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
-                let raw_hash = hash_config_content(&raw);
-                if cfg.migrate_and_normalize() {
-                    if let Ok(saved_hash) = save_config(&cfg, &path) {
-                        return (cfg, path, None, Some(saved_hash));
+        let load_err = match fs::read_to_string(&path) {
+            Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    let raw_hash = hash_config_content(&raw);
+                    if cfg.migrate_and_normalize() {
+                        match save_config(&cfg, &path) {
+                            Ok(saved_hash) => return (cfg, path, None, Some(saved_hash)),
+                            Err(err) => crate::app_log::log_line(&format!(
+                                "config migration save failed for {}: {err}",
+                                path.display()
+                            )),
+                        }
                     }
+                    return (cfg, path, None, Some(raw_hash));
                 }
-                return (cfg, path, None, Some(raw_hash));
-            }
-        }
+                Err(err) => format!("parse error: {err}"),
+            },
+            Err(err) => format!("read error: {err}"),
+        };
+        crate::app_log::log_line(&format!("failed to load {}: {load_err}", path.display()));
 
         // The file exists but is unreadable or fails to parse. Never write over
         // user data (launchers, layout, window placement): preserve the original
@@ -980,11 +996,11 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u6
         }
         let warning = match fs::rename(&path, &backup) {
             Ok(()) => format!(
-                "config.toml was unreadable; backed up to {} and started with defaults",
+                "config.toml was unreadable ({load_err}); backed up to {} and started with defaults",
                 backup.display()
             ),
             Err(err) => format!(
-                "config.toml is unreadable and could not be backed up ({err}); \
+                "config.toml is unreadable ({load_err}) and could not be backed up ({err}); \
                  started with defaults WITHOUT overwriting it"
             ),
         };
@@ -992,8 +1008,12 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u6
         let cfg = AppConfig::default();
         let mut saved_hash = None;
         if !path.exists() {
-            if let Ok(hash) = save_config(&cfg, &path) {
-                saved_hash = Some(hash);
+            match save_config(&cfg, &path) {
+                Ok(hash) => saved_hash = Some(hash),
+                Err(err) => crate::app_log::log_line(&format!(
+                    "failed to write default config to {}: {err}",
+                    path.display()
+                )),
             }
         }
         return (cfg, path, Some(warning), saved_hash);
@@ -1001,8 +1021,12 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u6
     let cfg = AppConfig::default();
     let mut saved_hash = None;
     if !path.exists() {
-        if let Ok(hash) = save_config(&cfg, &path) {
-            saved_hash = Some(hash);
+        match save_config(&cfg, &path) {
+            Ok(hash) => saved_hash = Some(hash),
+            Err(err) => crate::app_log::log_line(&format!(
+                "failed to create initial config at {}: {err}",
+                path.display()
+            )),
         }
     }
     (cfg, path, None, saved_hash)
@@ -1013,7 +1037,8 @@ pub fn load_or_create_config() -> (AppConfig, PathBuf, Option<String>, Option<u6
 /// mid-write never truncates the only copy. Returns the content hash (see
 /// `hash_config_content`) of exactly what was written.
 pub fn save_config(cfg: &AppConfig, path: &Path) -> Result<u64, String> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
     let content =
@@ -1023,7 +1048,6 @@ pub fn save_config(cfg: &AppConfig, path: &Path) -> Result<u64, String> {
     let write_res = (|| -> Result<(), String> {
         let mut file = fs::File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp config: {e}"))?;
-        use std::io::Write;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("Failed to write temp config: {e}"))?;
         file.sync_all()

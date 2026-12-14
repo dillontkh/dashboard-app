@@ -20,14 +20,14 @@ use iced::touch;
 use iced::widget::canvas::{self, Canvas, Gradient};
 use iced::{Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
-use crate::theme::{self, AppPalette};
+use crate::theme;
 use crate::ui::UiMessage;
 use std::f32::consts::{SQRT_2, TAU};
 
 /// Fixed picker size (square).
-pub const SIZE: f32 = 220.0;
+pub const SIZE: f32 = 160.0;
 /// Height of the sticky pane card: picker + padding + hex line + action row.
-pub const PICKER_CARD_HEIGHT: f32 = 310.0;
+pub const PICKER_CARD_HEIGHT: f32 = 250.0;
 /// Gap kept between the viewport top and the pinned picker card.
 pub const STICKY_TOP_GAP: f32 = 14.0;
 /// Gap kept between the pinned card and the bottom of the color section.
@@ -35,16 +35,18 @@ pub const STICKY_BOTTOM_GAP: f32 = 8.0;
 /// Outer radius of the hue ring.
 const RING_OUT: f32 = SIZE / 2.0 - 2.0;
 /// Inner radius of the hue ring.
-const RING_IN: f32 = RING_OUT - 22.0;
+const RING_IN: f32 = RING_OUT - 18.0;
 /// Mid radius where the hue thumb rides.
 const RING_MID: f32 = (RING_OUT + RING_IN) / 2.0;
 /// Width of the dark halo drawn around the hue thumb.
-const HUE_THUMB_HALO: f32 = 5.0;
+const HUE_THUMB_HALO: f32 = 4.0;
 /// Radius of the hue thumb's circle; the halo extends half its width beyond.
-const HUE_THUMB_RADIUS: f32 = 7.5;
+const HUE_THUMB_RADIUS: f32 = 6.5;
+/// Width of the dark halo around the saturation/value thumb.
+const SV_THUMB_HALO: f32 = 3.5;
 /// Width of the saturation/value thumb's outline.
 const SV_THUMB_STROKE: f32 = 2.0;
-/// Radius of the saturation/value thumb's circle; the outline extends half
+/// Radius of the saturation/value thumb's circle; the halo extends half
 /// its width beyond.
 const SV_THUMB_RADIUS: f32 = 7.5;
 /// Clearance kept between the corners of the square — thumb included — and
@@ -61,8 +63,8 @@ const RING_STROKE: f32 = RING_OUT - RING_IN;
 // the ring, a thumb spilling off the canvas — fails the build outright.
 const _: () = {
     assert!(
-        SQUARE_HALF * SQRT_2 + SV_THUMB_RADIUS + SV_THUMB_STROKE / 2.0 <= RING_IN,
-        "the SV square, thumb included, must stay clear of the hue ring"
+        SQUARE_HALF * SQRT_2 + SV_THUMB_RADIUS + SV_THUMB_HALO / 2.0 <= RING_IN,
+        "the SV square, thumb halo included, must stay clear of the hue ring"
     );
     assert!(
         RING_MID + HUE_THUMB_RADIUS + HUE_THUMB_HALO / 2.0 <= RING_OUT,
@@ -80,32 +82,35 @@ const _: () = {
 };
 
 /// Which part of the picker a drag is manipulating.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Region {
     Ring,
     Square,
 }
 
-/// Per-widget drag state (lives in the widget tree across redraws).
+/// Active input modality and dragged region (mutually exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragSource {
+    Mouse(Region),
+    Touch(touch::Finger, Region),
+}
+
+/// Per-widget drag state and cached static hue ring.
 #[derive(Debug, Default)]
 pub struct PickerState {
-    dragging: Option<Region>,
-    active_finger: Option<touch::Finger>,
+    dragging: Option<DragSource>,
+    hue_ring_cache: canvas::Cache,
 }
 
 #[derive(Clone)]
 pub struct ColorPickerWidget {
     /// (hue, saturation, value), each 0..=1.
     hsv: (f32, f32, f32),
-    _palette: AppPalette,
 }
 
 impl ColorPickerWidget {
-    pub fn new(hsv: (f32, f32, f32), palette: AppPalette) -> Self {
-        Self {
-            hsv,
-            _palette: palette,
-        }
+    pub fn new(hsv: (f32, f32, f32)) -> Self {
+        Self { hsv }
     }
 
     /// Center of the ring, in widget-local coordinates.
@@ -113,14 +118,14 @@ impl ColorPickerWidget {
         Point::new(SIZE / 2.0, SIZE / 2.0)
     }
 
-    fn hue_from_pos(&self, center: Point, pos: Point) -> f32 {
+    fn hue_from_pos(center: Point, pos: Point) -> f32 {
         let dx = pos.x - center.x;
         let dy = pos.y - center.y;
         // Normalized angle (clockwise from +x); matches `hue_thumb_pos`.
         ((dy.atan2(dx) / TAU) + 1.0) % 1.0
     }
 
-    fn sv_from_pos(&self, center: Point, pos: Point) -> (f32, f32) {
+    fn sv_from_pos(center: Point, pos: Point) -> (f32, f32) {
         let side = SQUARE_HALF * 2.0;
         let s = ((pos.x - (center.x - SQUARE_HALF)) / side).clamp(0.0, 1.0);
         let v = 1.0 - ((pos.y - (center.y - SQUARE_HALF)) / side).clamp(0.0, 1.0);
@@ -143,7 +148,7 @@ impl ColorPickerWidget {
         )
     }
 
-    fn region_at(&self, center: Point, pos: Point) -> Option<Region> {
+    fn region_at(center: Point, pos: Point) -> Option<Region> {
         let d = {
             let v = pos - center;
             (v.x * v.x + v.y * v.y).sqrt()
@@ -161,18 +166,17 @@ impl ColorPickerWidget {
     }
 
     /// Message that moves the thumb of `region` to the widget-local `pos`.
-    fn message_at(&self, region: Region, center: Point, pos: Point) -> UiMessage {
+    fn message_at(region: Region, center: Point, pos: Point) -> UiMessage {
         match region {
-            Region::Ring => UiMessage::ColorPickedHue(self.hue_from_pos(center, pos)),
+            Region::Ring => UiMessage::ColorPickedHue(Self::hue_from_pos(center, pos)),
             Region::Square => {
-                let (s, v) = self.sv_from_pos(center, pos);
+                let (s, v) = Self::sv_from_pos(center, pos);
                 UiMessage::ColorPickedSv { s, v }
             }
         }
     }
 
     fn handle_input(
-        &self,
         state: &mut PickerState,
         event: canvas::Event,
         bounds: Rectangle,
@@ -186,63 +190,68 @@ impl ColorPickerWidget {
         let mut status = iced::event::Status::Ignored;
 
         match event {
-            canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+            canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+                if state.dragging.is_none() =>
+            {
                 if let Some(pos) = position() {
-                    if let Some(region) = self.region_at(center, pos) {
-                        state.dragging = Some(region);
+                    if let Some(region) = Self::region_at(center, pos) {
+                        state.dragging = Some(DragSource::Mouse(region));
                         // Act immediately on press, not only on the first move.
-                        let msg = self.message_at(region, center, pos);
+                        let msg = Self::message_at(region, center, pos);
                         return (iced::event::Status::Captured, Some(msg));
                     }
                 }
             }
             canvas::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
-                if let Some(region) = state.dragging {
+                if let Some(DragSource::Mouse(region)) = state.dragging {
                     status = iced::event::Status::Captured;
                     // While a drag is in flight the pointer may leave the
                     // scrollable, where no translated position exists; the
                     // drag simply holds its last value until it comes back.
                     if let Some(pos) = position() {
-                        let msg = self.message_at(region, center, pos);
+                        let msg = Self::message_at(region, center, pos);
                         return (status, Some(msg));
                     }
                 }
             }
             canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                if state.dragging.take().is_some() {
+                if matches!(state.dragging, Some(DragSource::Mouse(_))) {
+                    state.dragging = None;
                     status = iced::event::Status::Captured;
                 }
             }
-            canvas::Event::Touch(iced::touch::Event::FingerPressed { id, .. }) => {
+            canvas::Event::Touch(iced::touch::Event::FingerPressed { id, .. })
+                if state.dragging.is_none() =>
+            {
                 if let Some(pos) = position() {
-                    if let Some(region) = self.region_at(center, pos) {
-                        // Single-finger widget; remember the finger by overwriting the drag.
-                        state.dragging = Some(region);
-                        state.active_finger = Some(id);
-                        let msg = self.message_at(region, center, pos);
+                    if let Some(region) = Self::region_at(center, pos) {
+                        state.dragging = Some(DragSource::Touch(id, region));
+                        let msg = Self::message_at(region, center, pos);
                         return (iced::event::Status::Captured, Some(msg));
                     }
                 }
             }
-            canvas::Event::Touch(iced::touch::Event::FingerMoved { id, .. })
-                if state.active_finger == Some(id) =>
-            {
-                if let Some(region) = state.dragging {
-                    // The gesture belongs to the picker wherever the finger is.
-                    status = iced::event::Status::Captured;
-                    if let Some(pos) = position() {
-                        let msg = self.message_at(region, center, pos);
-                        return (status, Some(msg));
+            canvas::Event::Touch(iced::touch::Event::FingerMoved { id, .. }) => {
+                if let Some(DragSource::Touch(active, region)) = state.dragging {
+                    if active == id {
+                        // The gesture belongs to the picker wherever the finger is.
+                        status = iced::event::Status::Captured;
+                        if let Some(pos) = position() {
+                            let msg = Self::message_at(region, center, pos);
+                            return (status, Some(msg));
+                        }
                     }
                 }
             }
             canvas::Event::Touch(
                 iced::touch::Event::FingerLifted { id, .. }
                 | iced::touch::Event::FingerLost { id, .. },
-            ) if state.active_finger == Some(id) => {
-                state.active_finger = None;
-                if state.dragging.take().is_some() {
-                    status = iced::event::Status::Captured;
+            ) => {
+                if let Some(DragSource::Touch(active, _)) = state.dragging {
+                    if active == id {
+                        state.dragging = None;
+                        status = iced::event::Status::Captured;
+                    }
                 }
             }
             _ => {}
@@ -251,12 +260,9 @@ impl ColorPickerWidget {
         (status, None)
     }
 
-    fn draw_scene(&self, frame: &mut canvas::Frame) {
+    fn draw_hue_ring(frame: &mut canvas::Frame) {
         let center = Self::center();
-        let (h, s, v) = self.hsv;
-
-        // Hue ring: 60 stroked arc segments, each a solid hue color.
-        let segments = 60;
+        let segments = 120;
         for i in 0..segments {
             let start = (i as f32) / segments as f32 * TAU;
             let end = ((i + 1) as f32) / segments as f32 * TAU;
@@ -276,6 +282,11 @@ impl ColorPickerWidget {
                     .with_width(RING_STROKE),
             );
         }
+    }
+
+    fn draw_foreground(&self, frame: &mut canvas::Frame) {
+        let center = Self::center();
+        let (h, s, v) = self.hsv;
 
         // Saturation/value square: horizontal white -> hue gradient, overlaid
         // with a vertical transparent -> black gradient.
@@ -326,14 +337,22 @@ impl ColorPickerWidget {
                 .with_width(2.5),
         );
 
-        // SV thumb at the current (s, v) position, filled with the picked color.
+        // SV thumb at the current (s, v) position, filled with the picked color
+        // and framed with a high-contrast halo + white ring.
         let sv_pos = Self::sv_thumb_pos(center, s, v);
         let picked = theme::hsv_to_rgb(h, s, v);
-        frame.fill(&canvas::Path::circle(sv_pos, SV_THUMB_RADIUS), picked);
+        let sv_thumb = canvas::Path::circle(sv_pos, SV_THUMB_RADIUS);
+        frame.fill(&sv_thumb, picked);
         frame.stroke(
-            &canvas::Path::circle(sv_pos, SV_THUMB_RADIUS),
+            &sv_thumb,
             canvas::Stroke::default()
-                .with_color(if v > 0.4 { Color::BLACK } else { Color::WHITE })
+                .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))
+                .with_width(SV_THUMB_HALO),
+        );
+        frame.stroke(
+            &sv_thumb,
+            canvas::Stroke::default()
+                .with_color(Color::WHITE)
                 .with_width(SV_THUMB_STROKE),
         );
     }
@@ -349,20 +368,23 @@ impl canvas::Program<UiMessage> for ColorPickerWidget {
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> (iced::event::Status, Option<UiMessage>) {
-        self.handle_input(state, event, bounds, cursor)
+        Self::handle_input(state, event, bounds, cursor)
     }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        self.draw_scene(&mut frame);
-        vec![frame.into_geometry()]
+        let ring = state
+            .hue_ring_cache
+            .draw(renderer, bounds.size(), Self::draw_hue_ring);
+        let mut fg = canvas::Frame::new(renderer, bounds.size());
+        self.draw_foreground(&mut fg);
+        vec![ring, fg.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -383,9 +405,7 @@ impl super::UnfocusReset<PickerState> for ColorPickerWidget {
     fn reset_on_unfocus(&self, state: &mut PickerState) -> (bool, Option<UiMessage>) {
         // Release semantics for the picker are silent (value already
         // published live during the drag): just clear the drag state.
-        let changed = state.dragging.is_some() || state.active_finger.is_some();
-        state.dragging = None;
-        state.active_finger = None;
+        let changed = state.dragging.take().is_some();
         (changed, None)
     }
 }
@@ -470,12 +490,11 @@ impl From<BoundsProbe> for Element<'_, UiMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ThemeMode;
 
     const EPSILON: f32 = 1e-4;
 
     fn picker() -> ColorPickerWidget {
-        ColorPickerWidget::new((0.0, 0.0, 0.0), theme::palette(ThemeMode::Dark))
+        ColorPickerWidget::new((0.0, 0.0, 0.0))
     }
 
     #[test]
@@ -490,9 +509,9 @@ mod tests {
         // grows with scroll to cancel the content's upward movement.
         assert_eq!(sticky_offset(200.0, 0.0, pane_top, pane_bottom), 114.0);
 
-        // Cap: stops at the section bottom (800 - 310 - 8), so the picker can
+        // Cap: stops at the section bottom (800 - 250 - 8), so the picker can
         // never overlap content below the color section.
-        assert_eq!(sticky_offset(10_000.0, 0.0, pane_top, pane_bottom), 482.0);
+        assert_eq!(sticky_offset(10_000.0, 0.0, pane_top, pane_bottom), 542.0);
 
         // Pane smaller than the card: never pinned.
         assert_eq!(sticky_offset(1_000.0, 0.0, 100.0, 200.0), 0.0);
@@ -524,64 +543,69 @@ mod tests {
 
     #[test]
     fn regions_split_ring_square_and_the_gap_between() {
-        let p = picker();
+        let _ = picker();
         let c = ColorPickerWidget::center();
 
-        assert_eq!(p.region_at(c, c), Some(Region::Square));
+        assert_eq!(ColorPickerWidget::region_at(c, c), Some(Region::Square));
         assert_eq!(
-            p.region_at(c, c + Vector::new(SQUARE_HALF, -SQUARE_HALF)),
+            ColorPickerWidget::region_at(c, c + Vector::new(SQUARE_HALF, -SQUARE_HALF)),
             Some(Region::Square)
         );
         assert_eq!(
-            p.region_at(c, c + Vector::new(RING_MID, 0.0)),
+            ColorPickerWidget::region_at(c, c + Vector::new(RING_MID, 0.0)),
             Some(Region::Ring)
         );
         assert_eq!(
-            p.region_at(c, c + Vector::new(0.0, -RING_IN)),
+            ColorPickerWidget::region_at(c, c + Vector::new(0.0, -RING_IN)),
             Some(Region::Ring)
         );
 
         // Between a square edge and the ring there is now dead space: nothing
         // to grab there.
         let midway = (SQUARE_HALF + RING_IN) / 2.0;
-        assert_eq!(p.region_at(c, c + Vector::new(midway, 0.0)), None);
         assert_eq!(
-            p.region_at(c, c + Vector::new(RING_IN - 1.0, RING_IN - 1.0)),
+            ColorPickerWidget::region_at(c, c + Vector::new(midway, 0.0)),
+            None
+        );
+        assert_eq!(
+            ColorPickerWidget::region_at(c, c + Vector::new(RING_IN - 1.0, RING_IN - 1.0)),
             None
         );
         // Outside the ring: nothing either.
-        assert_eq!(p.region_at(c, c + Vector::new(RING_OUT + 1.0, 0.0)), None);
+        assert_eq!(
+            ColorPickerWidget::region_at(c, c + Vector::new(RING_OUT + 1.0, 0.0)),
+            None
+        );
     }
 
     #[test]
     fn sv_thumb_position_reads_back_as_the_same_saturation_and_value() {
-        let p = picker();
         let c = ColorPickerWidget::center();
 
         for i in 0..=10 {
             for j in 0..=10 {
                 let (s, v) = (i as f32 / 10.0, j as f32 / 10.0);
-                let (s2, v2) = p.sv_from_pos(c, ColorPickerWidget::sv_thumb_pos(c, s, v));
+                let (s2, v2) =
+                    ColorPickerWidget::sv_from_pos(c, ColorPickerWidget::sv_thumb_pos(c, s, v));
                 assert!((s2 - s).abs() < EPSILON && (v2 - v).abs() < EPSILON);
             }
         }
 
         // Positions off the square clamp to its edges rather than going out of
         // range, which is what lets a drag run past the widget.
-        let (s, v) = p.sv_from_pos(c, c + Vector::new(-500.0, 500.0));
+        let (s, v) = ColorPickerWidget::sv_from_pos(c, c + Vector::new(-500.0, 500.0));
         assert_eq!((s, v), (0.0, 0.0));
-        let (s, v) = p.sv_from_pos(c, c + Vector::new(500.0, -500.0));
+        let (s, v) = ColorPickerWidget::sv_from_pos(c, c + Vector::new(500.0, -500.0));
         assert_eq!((s, v), (1.0, 1.0));
     }
 
     #[test]
     fn hue_thumb_position_reads_back_as_the_same_hue() {
-        let p = picker();
         let c = ColorPickerWidget::center();
 
         for i in 0..24 {
             let h = i as f32 / 24.0;
-            let read = p.hue_from_pos(c, ColorPickerWidget::hue_thumb_pos(c, h));
+            let read = ColorPickerWidget::hue_from_pos(c, ColorPickerWidget::hue_thumb_pos(c, h));
             let delta = (read - h)
                 .abs()
                 .min((read - h + 1.0).abs())
@@ -597,7 +621,7 @@ mod tests {
         assert!(
             (quarter.y - (c.y + RING_MID)).abs() < EPSILON && (quarter.x - c.x).abs() < EPSILON
         );
-        let read = p.hue_from_pos(c, c + Vector::new(0.0, RING_MID));
+        let read = ColorPickerWidget::hue_from_pos(c, c + Vector::new(0.0, RING_MID));
         assert!((read - 0.25).abs() < EPSILON);
     }
 }
