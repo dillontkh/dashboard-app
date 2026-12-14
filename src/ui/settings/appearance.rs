@@ -5,21 +5,19 @@ use std::sync::{Arc, Mutex};
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
-use iced::{Background, Border, Color, Element, Length, Shadow};
+use iced::{Background, Border, Color, Element, Length, Shadow, Vector};
 
 use crate::config::{AppConfig, ThemeMode};
 use crate::theme::{self, AppPalette};
-use crate::ui::apple_switch::AppleSwitch;
 use crate::ui::settings::theme::{
     SettingsTheme, card_container_style, mix_color, settings_input_style, settings_scrollbar,
 };
 use crate::ui::settings::widgets::{
-    GROUP_ROW_PAD_X, SegmentItem, color_dot, grouped_card, page_header, section_heading,
-    segmented_control, setting_row, swatch_button,
+    GROUP_ROW_PAD_X, SegmentItem, apple_switch, color_dot, grouped_card, page_header,
+    section_heading, segmented_control, setting_row, swatch_button,
 };
-use crate::ui::{
-    ColorField, ColorPickerState, UiMessage, color_picker, icons, transparency_slider,
-};
+use crate::ui::slider::PillSliderSpec;
+use crate::ui::{ColorField, ColorPickerState, UiMessage, color_picker, icons};
 
 /// Text size shared by the hex box and the action buttons in the picker card.
 pub const PICKER_ROW_TEXT: f32 = 12.0;
@@ -75,6 +73,51 @@ fn transparency_slider_row<'a>(
     } else {
         0
     };
+    let slider: Element<'_, UiMessage> = PillSliderSpec {
+        value,
+        enabled,
+        height: Length::Fixed(24.0),
+        thumb_radius: 8.0,
+        track_height: 4.0,
+        track_color: if enabled {
+            palette.border_strong
+        } else {
+            palette.border_subtle
+        },
+        active_color: if enabled {
+            palette.accent_blue
+        } else {
+            palette.text_muted
+        },
+        thumb_color: if enabled {
+            Color::WHITE
+        } else {
+            palette.bg_elevated
+        },
+        thumb_border: Border {
+            color: if enabled {
+                theme::with_alpha(Color::BLACK, 0.22)
+            } else {
+                palette.border_subtle
+            },
+            width: 1.0,
+            radius: Radius::from(8.0),
+        },
+        thumb_shadow: if enabled {
+            Shadow {
+                color: theme::with_alpha(Color::BLACK, 0.24),
+                offset: Vector::new(0.0, 1.5),
+                blur_radius: 4.0,
+            }
+        } else {
+            Shadow::default()
+        },
+        emit_step: 0.005,
+        quantize: Some(100.0),
+        on_change,
+        on_release: None,
+    }
+    .into();
 
     row![
         column![
@@ -87,7 +130,7 @@ fn transparency_slider_row<'a>(
         .spacing(2)
         .width(Length::FillPortion(2)),
         row![
-            transparency_slider::TransparencySliderWidget::new(value, enabled, palette, on_change),
+            slider,
             container(
                 text(format!("{pct}%"))
                     .size(12.5)
@@ -309,13 +352,12 @@ pub fn view<'a>(
             setting_row(
                 "Transparency Mode",
                 "Acrylic backdrop tinted by your Background & Card colors",
-                AppleSwitch::new(
+                apple_switch(
                     draft.frosted_glass,
                     palette,
                     st.surfaces.is_light_surface,
                     UiMessage::SetFrostedGlass,
-                )
-                .into(),
+                ),
                 palette,
             ),
             transparency_slider_row(

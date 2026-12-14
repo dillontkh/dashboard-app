@@ -15,8 +15,6 @@ use crate::config::{
     AppConfig, DashboardLayout, DisplayMode, LauncherItem, LauncherKind, TELEMETRY_INTERVAL_MAX_MS,
     TELEMETRY_INTERVAL_MIN_MS, ThemeMode, ThemeOverrides, parse_config_str, save_config,
 };
-#[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-use crate::screenshot::ScreenshotSession;
 use crate::theme;
 use crate::types::{AudioState, TelemetrySnapshot, TrayCommand, VisualizerSnapshot, WindowStatus};
 use crate::ui::{
@@ -58,19 +56,12 @@ pub enum Message {
     ConfigFileChanged,
     CommandCompleted(Result<Option<String>, String>),
     AudioDeviceSwitched(Result<AudioState, String>),
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    ScreenshotReady,
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    ScreenshotCaptured(window::Screenshot),
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    ScreenshotSaved(Result<(), String>),
 }
 
 pub struct DashboardApp {
     config: AppConfig,
     draft_config: AppConfig,
     config_path: PathBuf,
-    config_path_str: String,
     /// Content hash of the config bytes this process last wrote (or loaded),
     /// so the file watcher can tell its own writes from external edits.
     last_saved_hash: Option<u64>,
@@ -90,7 +81,6 @@ pub struct DashboardApp {
     settings_id: Option<window::Id>,
     dashboard_size: Size,
     window_status: WindowStatus,
-    display_mode: DisplayMode,
     edit_mode: bool,
     settings_tab: SettingsTab,
     /// Launcher ids whose settings card is expanded. Cards start collapsed; this is
@@ -116,10 +106,6 @@ pub struct DashboardApp {
     advanced_colors_open: bool,
     status_banner: Option<StatusBanner>,
     now: DateTime<Local>,
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    screenshot_session: Option<ScreenshotSession>,
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    screenshot_failed_flag: Option<Arc<AtomicBool>>,
 }
 
 fn app_window_icon() -> Option<window::Icon> {
@@ -181,22 +167,7 @@ impl DashboardApp {
     ) -> (Self, Task<Message>) {
         let startup_enabled = win::window_ctrl::is_startup_enabled();
         config.launch_at_startup = startup_enabled;
-        config.layout.normalize();
-        let draft_config = config.clone();
-        let interval_input = config.telemetry_interval_ms.to_string();
         let display_mode = config.window.display_mode;
-        let color_picker = ColorPickerState {
-            mode: config.theme_mode,
-            field: ColorField::Accent,
-            hue: 0.0,
-            sat: 0.0,
-            val: 0.0,
-            sticky_offset: 0.0,
-        };
-        let initial_size = Size::new(
-            config.window.width.max(720.0),
-            config.window.height.max(280.0),
-        );
 
         let (dashboard_id, open_task) = window::open(dashboard_window_settings(&config));
 
@@ -221,51 +192,16 @@ impl DashboardApp {
             text,
         });
 
-        let window_status = WindowStatus {
-            display_mode,
-            ..WindowStatus::default()
-        };
-
-        let mut app = Self {
+        let mut app = Self::base(
             config,
-            draft_config,
-            config_path_str: config_path.to_string_lossy().into_owned(),
             config_path,
             last_saved_hash,
-            last_placement_error: None,
-            pending_placement_save: None,
-            last_volume_interaction: None,
-            telemetry_collector: Arc::new(Mutex::new(TelemetryCollector::new())),
-            telemetry: TelemetrySnapshot::default(),
-            telemetry_caches: ui::telemetry::TelemetryCaches::default(),
-            visualizer: VisualizerSnapshot::default(),
-            visualizer_device_gen: Arc::new(AtomicU64::new(0)),
-            audio_ctrl: AudioController::new(),
-            audio: AudioState::default(),
             tray,
-            dashboard_id,
-            settings_id: None,
-            dashboard_size: initial_size,
-            window_status,
-            display_mode,
-            edit_mode: false,
-            settings_tab: SettingsTab::default(),
-            expanded_launcher_ids: HashSet::new(),
-            launcher_drag_active: false,
-            launcher_anim_until: None,
-            interval_input,
-            color_picker,
-            color_hex_input: None,
-            color_section_bounds: Arc::new(Mutex::new(None)),
-            color_scroll: None,
-            advanced_colors_open: false,
             status_banner,
-            now: Local::now(),
-            #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-            screenshot_session: None,
-            #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-            screenshot_failed_flag: None,
-        };
+            WindowStatus::default(),
+            dashboard_id,
+            None,
+        );
 
         // No initial audio fetch task: `audio_watch_stream` fetches the
         // initial state itself before subscribing to events.
@@ -281,18 +217,29 @@ impl DashboardApp {
         (app, initial_tasks)
     }
 
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    pub fn new_screenshot(
+    /// Shared construction for the dashboard window: callers pass in the
+    /// tray/banner/window-status differences.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor takes the dashboard/setup parts inline"
+    )]
+    fn base(
         mut config: AppConfig,
         config_path: PathBuf,
-        out_dir: PathBuf,
-        failed_flag: Arc<AtomicBool>,
-    ) -> (Self, Task<Message>) {
-        config.launch_at_startup = false;
+        last_saved_hash: Option<u64>,
+        tray: Option<TrayManager>,
+        status_banner: Option<StatusBanner>,
+        window_status: WindowStatus,
+        dashboard_id: window::Id,
+        settings_id: Option<window::Id>,
+    ) -> Self {
         config.layout.normalize();
         let draft_config = config.clone();
+        let initial_size = Size::new(
+            config.window.width.max(720.0),
+            config.window.height.max(280.0),
+        );
         let interval_input = config.telemetry_interval_ms.to_string();
-        let display_mode = config.window.display_mode;
         let color_picker = ColorPickerState {
             mode: config.theme_mode,
             field: ColorField::Accent,
@@ -301,24 +248,11 @@ impl DashboardApp {
             val: 0.0,
             sticky_offset: 0.0,
         };
-        let initial_size = Size::new(
-            config.window.width.max(720.0),
-            config.window.height.max(280.0),
-        );
-
-        let (settings_id, open_task) = window::open(settings_window_settings(&config));
-        let window_status = WindowStatus {
-            display_mode,
-            monitor_name: String::from("CORSAIR XENEON EDGE"),
-            ..WindowStatus::default()
-        };
-
-        let mut app = Self {
+        Self {
             config,
             draft_config,
-            config_path_str: config_path.to_string_lossy().into_owned(),
             config_path,
-            last_saved_hash: None,
+            last_saved_hash,
             last_placement_error: None,
             pending_placement_save: None,
             last_volume_interaction: None,
@@ -329,12 +263,11 @@ impl DashboardApp {
             visualizer_device_gen: Arc::new(AtomicU64::new(0)),
             audio_ctrl: AudioController::new(),
             audio: AudioState::default(),
-            tray: None,
-            dashboard_id: window::Id::unique(),
-            settings_id: Some(settings_id),
+            tray,
+            dashboard_id,
+            settings_id,
             dashboard_size: initial_size,
             window_status,
-            display_mode,
             edit_mode: false,
             settings_tab: SettingsTab::default(),
             expanded_launcher_ids: HashSet::new(),
@@ -346,29 +279,9 @@ impl DashboardApp {
             color_section_bounds: Arc::new(Mutex::new(None)),
             color_scroll: None,
             advanced_colors_open: false,
-            status_banner: None,
+            status_banner,
             now: Local::now(),
-            screenshot_session: Some(ScreenshotSession::new(out_dir)),
-            screenshot_failed_flag: Some(failed_flag),
-        };
-        app.sync_color_picker();
-
-        (app, open_task.map(|_| Message::WindowOpened))
-    }
-
-    fn is_screenshot_mode(&self) -> bool {
-        #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-        {
-            self.screenshot_session.is_some()
         }
-        #[cfg(not(any(debug_assertions, feature = "screenshot-harness")))]
-        {
-            false
-        }
-    }
-
-    pub fn has_unsaved_changes(&self) -> bool {
-        has_unsaved_settings(&self.config, &self.draft_config, &self.interval_input)
     }
 
     pub fn title(&self, id: window::Id) -> String {
@@ -405,7 +318,11 @@ impl DashboardApp {
                 draft: &self.draft_config,
                 window_status: &self.window_status,
                 edit_mode: self.edit_mode,
-                has_unsaved: self.has_unsaved_changes(),
+                has_unsaved: has_unsaved_settings(
+                    &self.config,
+                    &self.draft_config,
+                    &self.interval_input,
+                ),
                 active_tab: self.settings_tab,
                 expanded_launcher_ids: &self.expanded_launcher_ids,
                 interval_input: &self.interval_input,
@@ -413,7 +330,7 @@ impl DashboardApp {
                 color_hex_input: self.color_hex_input.as_deref(),
                 color_section_bounds: Arc::clone(&self.color_section_bounds),
                 advanced_colors_open: self.advanced_colors_open,
-                config_path_str: &self.config_path_str,
+                config_path: &self.config_path,
                 status_banner: self.status_banner.as_ref().map(|b| StatusBannerRef {
                     tone: b.tone,
                     text: &b.text,
@@ -437,10 +354,6 @@ impl DashboardApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        if self.is_screenshot_mode() {
-            return iced::window::events().map(|(id, event)| Message::WindowEvent(id, event));
-        }
-
         let telemetry_ms = self
             .draft_config
             .telemetry_interval_ms
@@ -500,8 +413,9 @@ impl DashboardApp {
             }
 
             Message::TelemetrySampled(snapshot) => {
+                // No cache clear here: `TelemetryCaches::sync_key` already
+                // invalidates when the sampled values/palette change.
                 self.telemetry = snapshot;
-                self.telemetry_caches.clear();
                 Task::none()
             }
 
@@ -597,95 +511,6 @@ impl DashboardApp {
                 }
                 Task::none()
             }
-
-            #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-            Message::ScreenshotReady => {
-                if let Some(settings_id) = self.settings_id {
-                    window::screenshot(settings_id).map(Message::ScreenshotCaptured)
-                } else {
-                    iced::exit()
-                }
-            }
-
-            #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-            Message::ScreenshotCaptured(shot) => self.handle_screenshot_captured(&shot),
-
-            #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-            Message::ScreenshotSaved(result) => self.handle_screenshot_saved(result),
-        }
-    }
-
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    fn apply_screenshot_step(&mut self) -> Task<Message> {
-        let Some(session) = self.screenshot_session.as_ref() else {
-            return Task::none();
-        };
-        let Some(&(_, tab, mode, expand_first)) = ScreenshotSession::STEPS.get(session.step) else {
-            return iced::exit();
-        };
-        self.settings_tab = tab;
-        self.draft_config.theme_mode = mode;
-        self.color_picker.mode = mode;
-        self.sync_color_picker();
-        self.expanded_launcher_ids.clear();
-        if expand_first {
-            if let Some(first) = self.draft_config.launchers.first() {
-                self.expanded_launcher_ids.insert(first.id.clone());
-            }
-        }
-        let titlebar = self.sync_settings_titlebar_task();
-        let wait = Task::perform(
-            async {
-                tokio::time::sleep(Duration::from_millis(90)).await;
-            },
-            |()| Message::ScreenshotReady,
-        );
-        Task::batch([titlebar, wait])
-    }
-
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    fn handle_screenshot_captured(&mut self, shot: &window::Screenshot) -> Task<Message> {
-        let Some(session) = self.screenshot_session.as_ref() else {
-            return Task::none();
-        };
-        let Some(&(name, _, _, _)) = ScreenshotSession::STEPS.get(session.step) else {
-            return iced::exit();
-        };
-        let path = session.out_dir.join(format!("{name}.png"));
-        let width = shot.size.width;
-        let height = shot.size.height;
-        let bytes = shot.bytes.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    crate::screenshot::save_rgba_png(&path, width, height, &bytes).map_err(|err| {
-                        format!("screenshot save failed for {}: {err}", path.display())
-                    })
-                })
-                .await
-                .map_err(|err| format!("screenshot save task failed: {err}"))?
-            },
-            Message::ScreenshotSaved,
-        )
-    }
-
-    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-    fn handle_screenshot_saved(&mut self, result: Result<(), String>) -> Task<Message> {
-        let Some(session) = self.screenshot_session.as_mut() else {
-            return Task::none();
-        };
-        if let Err(err) = result {
-            crate::app_log::log_line(&err);
-            session.had_error = true;
-            if let Some(flag) = &self.screenshot_failed_flag {
-                flag.store(true, Ordering::Release);
-            }
-        }
-        session.step += 1;
-        if session.step >= ScreenshotSession::STEPS.len() {
-            iced::exit()
-        } else {
-            self.apply_screenshot_step()
         }
     }
 
@@ -1121,28 +946,17 @@ impl DashboardApp {
     fn handle_window_event(&mut self, id: window::Id, event: &window::Event) -> Task<Message> {
         if Some(id) == self.settings_id {
             match *event {
-                window::Event::Opened { .. } =>
-                {
-                    #[cfg(any(debug_assertions, feature = "screenshot-harness"))]
-                    if self.screenshot_session.is_some() {
-                        return self.apply_screenshot_step();
-                    }
-                }
                 window::Event::Moved(pos) => {
-                    if !self.is_screenshot_mode() {
-                        self.config.settings_window.x = Some(pos.x.round() as i32);
-                        self.config.settings_window.y = Some(pos.y.round() as i32);
-                        self.draft_config.settings_window = self.config.settings_window.clone();
-                        self.pending_placement_save = Some(Instant::now());
-                    }
+                    self.config.settings_window.x = Some(pos.x.round() as i32);
+                    self.config.settings_window.y = Some(pos.y.round() as i32);
+                    self.draft_config.settings_window = self.config.settings_window.clone();
+                    self.pending_placement_save = Some(Instant::now());
                 }
                 window::Event::Resized(size) => {
-                    if !self.is_screenshot_mode() {
-                        self.config.settings_window.width = size.width.max(680.0);
-                        self.config.settings_window.height = size.height.max(500.0);
-                        self.draft_config.settings_window = self.config.settings_window.clone();
-                        self.pending_placement_save = Some(Instant::now());
-                    }
+                    self.config.settings_window.width = size.width.max(680.0);
+                    self.config.settings_window.height = size.height.max(500.0);
+                    self.draft_config.settings_window = self.config.settings_window.clone();
+                    self.pending_placement_save = Some(Instant::now());
                 }
                 window::Event::Closed => {
                     self.settings_id = None;
@@ -1155,10 +969,6 @@ impl DashboardApp {
                     self.color_picker.sticky_offset = 0.0;
                     self.color_scroll = None;
                     self.color_hex_input = None;
-                    if self.is_screenshot_mode() {
-                        self.pending_placement_save = None;
-                        return iced::exit();
-                    }
                     if self.pending_placement_save.take().is_some() {
                         self.save_window_placement_to_disk();
                     }
@@ -1172,12 +982,13 @@ impl DashboardApp {
             return Task::none();
         }
 
+        let display_mode = self.config.window.display_mode;
         match *event {
             window::Event::Opened { size, .. } => {
                 self.dashboard_size = size;
-                let sync_task = sync_window_task(id, self.display_mode)
+                let sync_task = sync_window_task(id, display_mode)
                     .chain(frosted_glass_task(id, &self.draft_config));
-                let iced_mode = iced_mode_for_display_mode(self.display_mode);
+                let iced_mode = iced_mode_for_display_mode(display_mode);
                 if iced_mode == window::Mode::Windowed {
                     sync_task
                 } else {
@@ -1186,31 +997,31 @@ impl DashboardApp {
             }
 
             window::Event::Moved(pos) => {
-                if self.display_mode == DisplayMode::Windowed {
+                if display_mode == DisplayMode::Windowed {
                     self.config.window.x = Some(pos.x.round() as i32);
                     self.config.window.y = Some(pos.y.round() as i32);
                     self.draft_config.window = self.config.window.clone();
                     self.pending_placement_save = Some(Instant::now());
                 }
-                sync_window_task(id, self.display_mode)
+                sync_window_task(id, display_mode)
             }
 
             window::Event::Resized(size) => {
                 self.dashboard_size = size;
-                if self.display_mode == DisplayMode::Windowed {
+                if display_mode == DisplayMode::Windowed {
                     self.config.window.width = size.width.max(720.0);
                     self.config.window.height = size.height.max(280.0);
                     self.draft_config.window = self.config.window.clone();
                     self.pending_placement_save = Some(Instant::now());
                 }
-                sync_window_task(id, self.display_mode)
+                sync_window_task(id, display_mode)
             }
 
             window::Event::Unfocused => {
-                if self.display_mode == DisplayMode::Windowed {
+                if display_mode == DisplayMode::Windowed {
                     Task::none()
                 } else {
-                    maintain_display_task(id, self.display_mode)
+                    maintain_display_task(id, display_mode)
                 }
             }
 
@@ -1318,7 +1129,7 @@ impl DashboardApp {
         let bounds = *self
             .color_section_bounds
             .lock()
-            .expect("color section bounds lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((pane_top, pane_bottom)) = bounds {
             self.color_picker.sticky_offset =
                 color_picker::sticky_offset(scroll_y, viewport_top, pane_top, pane_bottom);
@@ -1370,15 +1181,12 @@ impl DashboardApp {
     }
 
     fn apply_display_mode(&mut self, mode: DisplayMode) -> Task<Message> {
-        self.display_mode = mode;
         self.config.window.display_mode = mode;
         self.config.window.fullscreen = mode != DisplayMode::Windowed;
         self.draft_config.window.display_mode = mode;
         self.draft_config.window.fullscreen = mode != DisplayMode::Windowed;
         self.pending_placement_save = None;
-        if !self.is_screenshot_mode() {
-            self.save_window_placement_to_disk();
-        }
+        self.save_window_placement_to_disk();
 
         if let Some(tray) = &self.tray {
             tray.update_display_mode(mode);
@@ -1395,7 +1203,9 @@ impl DashboardApp {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let mut guard = collector.lock().expect("telemetry collector lock poisoned");
+                    let mut guard = collector
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.sample()
                 })
                 .await
@@ -1460,6 +1270,7 @@ impl DashboardApp {
                 return Task::none();
             }
         };
+        let prev_mode = self.config.window.display_mode;
         let new_mode = apply_reload_from_disk(
             &mut self.config,
             &mut self.draft_config,
@@ -1479,8 +1290,7 @@ impl DashboardApp {
             frosted_glass_task(self.dashboard_id, &self.config),
             self.sync_settings_titlebar_task(),
         ]);
-        if self.display_mode != new_mode {
-            self.display_mode = new_mode;
+        if prev_mode != new_mode {
             if let Some(tray) = &self.tray {
                 tray.update_display_mode(new_mode);
             }
@@ -1509,9 +1319,6 @@ impl DashboardApp {
     }
 
     fn save_settings(&mut self) {
-        if self.is_screenshot_mode() {
-            return;
-        }
         self.draft_config.window = self.config.window.clone();
         self.draft_config.settings_window = self.config.settings_window.clone();
 
@@ -1581,9 +1388,6 @@ impl DashboardApp {
     }
 
     fn save_window_placement_to_disk(&mut self) {
-        if self.is_screenshot_mode() {
-            return;
-        }
         match save_config(&self.config, &self.config_path) {
             Ok(hash) => {
                 self.last_saved_hash = Some(hash);
@@ -1878,7 +1682,7 @@ fn telemetry_watch_stream(
             tick.tick().await;
             let c = Arc::clone(&collector);
             let Ok(next) = tokio::task::spawn_blocking(move || {
-                let mut guard = c.lock().expect("telemetry collector lock poisoned");
+                let mut guard = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.sample()
             })
             .await

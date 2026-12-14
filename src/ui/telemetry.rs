@@ -72,7 +72,7 @@ impl TelemetryCaches {
         let mut last = self
             .last_key
             .lock()
-            .expect("telemetry cache key mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if last.as_ref() != Some(&key) {
             self.combined.clear();
             *last = Some(key);

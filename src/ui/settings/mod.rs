@@ -177,7 +177,7 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
         color_hex_input,
         color_section_bounds,
         advanced_colors_open,
-        config_path_str,
+        config_path,
         status_banner,
     } = ctx;
     let st = SettingsTheme::from_config(draft);
@@ -218,19 +218,19 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
             mode_button(
                 "Windowed",
                 DisplayMode::Windowed,
-                window_status.display_mode,
+                draft.window.display_mode,
                 st,
             ),
             mode_button(
                 "Borderless Window",
                 DisplayMode::Borderless,
-                window_status.display_mode,
+                draft.window.display_mode,
                 st,
             ),
             mode_button(
                 "Fullscreen",
                 DisplayMode::Fullscreen,
-                window_status.display_mode,
+                draft.window.display_mode,
                 st,
             ),
         ]
@@ -295,7 +295,7 @@ pub fn view(ctx: SettingsViewCtx<'_>) -> Element<'_, UiMessage> {
         });
 
     let main_tab_content = match active_tab {
-        SettingsTab::General => general::view(draft, interval_input, config_path_str, st),
+        SettingsTab::General => general::view(draft, interval_input, config_path, st),
         SettingsTab::Appearance => appearance::view(
             draft,
             color_picker,
@@ -480,7 +480,7 @@ mod tests {
                     color_hex_input: hex,
                     color_section_bounds: Arc::clone(&bounds),
                     advanced_colors_open: adv,
-                    config_path_str: "config.toml",
+                    config_path: std::path::Path::new("config.toml"),
                     status_banner: None,
                 }));
             }

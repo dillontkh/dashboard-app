@@ -140,18 +140,17 @@ pub fn parse_hex_color(hex: &str) -> Option<Color> {
             let b = hex_nibble(bytes.next()?)?;
             Some(Color::from_rgb8(r * 17, g * 17, b * 17))
         }
-        6 => {
-            let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
-            Some(Color::from_rgb8(r, g, b))
-        }
-        8 => {
-            let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&raw[6..8], 16).ok()?;
-            Some(Color::from_rgba8(r, g, b, f32::from(a) / 255.0))
+        6 | 8 => {
+            let mut channels = [0u8; 4];
+            for (i, channel) in channels.iter_mut().enumerate().take(raw.len() / 2) {
+                *channel = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+            }
+            let [r, g, b, a] = channels;
+            if raw.len() == 6 {
+                Some(Color::from_rgb8(r, g, b))
+            } else {
+                Some(Color::from_rgba8(r, g, b, f32::from(a) / 255.0))
+            }
         }
         _ => None,
     }
@@ -186,6 +185,21 @@ pub fn with_alpha(color: Color, alpha: f32) -> Color {
     Color {
         a: alpha.clamp(0.0, 1.0),
         ..color
+    }
+}
+
+/// Linearly interpolates between two colors; non-finite `t` yields `a`.
+pub fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
     }
 }
 

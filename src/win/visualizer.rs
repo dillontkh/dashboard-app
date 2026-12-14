@@ -489,12 +489,14 @@ pub fn run_loopback_capture_loop(
     mut on_snapshot: impl FnMut(VisualizerSnapshot) -> bool,
 ) {
     let Ok(_com) = ComGuard::new() else {
+        crate::app_log::log_line("visualizer: COM init failed; capture disabled");
         return;
     };
     // SAFETY: `ComGuard` initialized MTA COM on this thread before creating `MMDeviceEnumerator`.
     let Ok(enumerator) = (unsafe {
         CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
     }) else {
+        crate::app_log::log_line("visualizer: enumerator creation failed; capture disabled");
         return;
     };
 
@@ -504,6 +506,7 @@ pub fn run_loopback_capture_loop(
     let mut seen_generation = device_generation.load(Ordering::Relaxed);
     let mut last_device_check = Instant::now();
     let mut sent_resting_after_active = true;
+    let mut logged_unavailable = false;
 
     while !stop.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -525,6 +528,12 @@ pub fn run_loopback_capture_loop(
         }
 
         let Some(active_stream) = stream.as_ref() else {
+            if !logged_unavailable {
+                logged_unavailable = true;
+                crate::app_log::log_line(
+                    "visualizer: no loopback stream available; retrying periodically",
+                );
+            }
             if !sent_resting_after_active {
                 analyzer.push_silence(FFT_SIZE);
                 let snap = analyzer.step(48_000);
@@ -537,6 +546,7 @@ pub fn run_loopback_capture_loop(
             continue;
         };
 
+        logged_unavailable = false;
         let sample_rate = active_stream.format.sample_rate;
         let bytes_per_frame = (active_stream.format.channels as usize)
             * ((active_stream.format.bits_per_sample / 8) as usize);

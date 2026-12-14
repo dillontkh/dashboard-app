@@ -228,7 +228,10 @@ impl TrayManager {
     }
 
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
-        let mut guard = self.queue.lock().expect("tray command mutex poisoned");
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.drain(..).collect()
     }
 }

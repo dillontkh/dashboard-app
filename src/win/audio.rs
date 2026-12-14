@@ -1,7 +1,7 @@
 //! Windows Core Audio volume, mute, default-device switching, and hot-swap notifications.
 
 use super::com::{ComGuard, pwstr_to_string_and_free};
-use crate::types::{AudioDevice, AudioDeviceKind, AudioState};
+use crate::types::{AudioDevice, AudioState};
 use std::fmt;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
@@ -119,11 +119,7 @@ fn default_endpoint_volume(
     }
 }
 
-fn enumerate_devices(
-    enumerator: &IMMDeviceEnumerator,
-    flow: EDataFlow,
-    kind: AudioDeviceKind,
-) -> Vec<AudioDevice> {
+fn enumerate_devices(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<AudioDevice> {
     // SAFETY: `enumerator` and its enumerated `IMMDeviceCollection` / `IMMDevice` instances are
     // valid COM objects on this thread.
     let default_id = unsafe {
@@ -157,7 +153,6 @@ fn enumerate_devices(
             id,
             name,
             is_default,
-            kind,
         });
     }
 
@@ -197,8 +192,8 @@ pub fn get_audio_state() -> AudioState {
         Err(_) => (0.5, false),
     };
 
-    let playback_devices = enumerate_devices(&enumerator, eRender, AudioDeviceKind::Playback);
-    let recording_devices = enumerate_devices(&enumerator, eCapture, AudioDeviceKind::Recording);
+    let playback_devices = enumerate_devices(&enumerator, eRender);
+    let recording_devices = enumerate_devices(&enumerator, eCapture);
 
     AudioState {
         master_volume,
@@ -442,14 +437,9 @@ const WATCHER_HEALTHY_INTERVAL: std::time::Duration = std::time::Duration::from_
 const WATCHER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const MAX_NO_DEVICE_RETRIES: u8 = 3;
 
-/// Reason the watcher woke up. The subscriber re-fetches full state for any of
-/// these, so the variants only exist for debugging/logging purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioWatchEvent {
-    Volume,
-    DefaultDevice,
-    DeviceList,
-}
+/// Watcher wake-up signal. The subscriber re-fetches full state on any
+/// signal, so no payload is carried.
+pub type AudioWatchEvent = ();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WatcherCommand {
@@ -738,7 +728,7 @@ impl WatcherBackend for ComWatcherBackend {
     }
 
     fn notify_state_refresh(&mut self) {
-        let _ = self.app_tx.send(AudioWatchEvent::Volume);
+        let _ = self.app_tx.send(());
     }
 }
 
@@ -808,7 +798,7 @@ struct VolumeNotificationClient {
 impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationClient_Impl {
     fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
         // Notifications arrive on audio threads; just signal, no COM work or locks here.
-        let _ = self.tx.send(AudioWatchEvent::Volume);
+        let _ = self.tx.send(());
         Ok(())
     }
 }
@@ -830,13 +820,13 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
             .send(WatcherCommand::DeviceChanged(pcwstr_to_option(
                 pwstrdeviceid,
             )));
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
+        let _ = self.app_tx.send(());
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
         let _ = self.cmd_tx.send(WatcherCommand::Reconcile { force: false });
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
+        let _ = self.app_tx.send(());
         Ok(())
     }
 
@@ -846,7 +836,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
             .send(WatcherCommand::DeviceChanged(pcwstr_to_option(
                 pwstrdeviceid,
             )));
-        let _ = self.app_tx.send(AudioWatchEvent::DeviceList);
+        let _ = self.app_tx.send(());
         Ok(())
     }
 
@@ -859,7 +849,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         if flow == eRender {
             let _ = self.cmd_tx.send(WatcherCommand::Reconcile { force: false });
             if role == eConsole {
-                let _ = self.app_tx.send(AudioWatchEvent::DefaultDevice);
+                let _ = self.app_tx.send(());
             }
         }
         Ok(())

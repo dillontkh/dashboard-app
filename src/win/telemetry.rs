@@ -1,14 +1,13 @@
-//! CPU and GPU telemetry collection via `sysinfo` and Windows PDH counters.
+//! CPU and GPU telemetry collection via Windows PDH counters.
 
 use crate::types::TelemetrySnapshot;
 use std::collections::HashMap;
 use std::fmt;
-use sysinfo::System;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -18,7 +17,8 @@ const PDH_MORE_DATA_RETRIES: usize = 3;
 
 struct SendPdhHandles {
     query: PDH_HQUERY,
-    counter: PDH_HCOUNTER,
+    gpu_counter: PDH_HCOUNTER,
+    cpu_counter: Option<PDH_HCOUNTER>,
 }
 
 // SAFETY: Windows PDH handles are not thread-affine; all mutation occurs under `&mut self`
@@ -37,34 +37,71 @@ impl PdhGpuQuery {
                 return None;
             }
 
-            let mut counter = PDH_HCOUNTER::default();
+            let mut gpu_counter = PDH_HCOUNTER::default();
             let status = PdhAddEnglishCounterW(
                 query,
                 w!("\\GPU Engine(*)\\Utilization Percentage"),
                 0,
-                &mut counter,
+                &mut gpu_counter,
             );
             if status != ERROR_SUCCESS.0 {
                 let _ = PdhCloseQuery(query);
                 return None;
             }
 
-            // Prime the counter with an initial collection so the first sample has delta data.
+            // CPU% from the same PDH query (verified against Get-Counter on
+            // this machine); optional so a missing counter only zeroes CPU.
+            let mut cpu_counter = PDH_HCOUNTER::default();
+            let cpu_counter = if PdhAddEnglishCounterW(
+                query,
+                w!("\\Processor(_Total)\\% Processor Time"),
+                0,
+                &mut cpu_counter,
+            ) == ERROR_SUCCESS.0
+            {
+                Some(cpu_counter)
+            } else {
+                None
+            };
+
+            // Prime the counters with an initial collection so the first sample has delta data.
             let _ = PdhCollectQueryData(query);
 
-            Some(Self(SendPdhHandles { query, counter }))
+            Some(Self(SendPdhHandles {
+                query,
+                gpu_counter,
+                cpu_counter,
+            }))
         }
     }
 
-    fn sample(&mut self) -> Option<f32> {
+    /// Reads the CPU counter formatted by the collect in [`Self::sample`].
+    fn sample_cpu(&self) -> Option<f32> {
+        let counter = self.0.cpu_counter?;
+        // SAFETY: `counter` is a live counter on `self.0.query`; `value` is
+        // a valid out-pointer for the formatted result.
+        unsafe {
+            let mut value = PDH_FMT_COUNTERVALUE::default();
+            if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value)
+                != ERROR_SUCCESS.0
+                || value.CStatus != ERROR_SUCCESS.0
+            {
+                return None;
+            }
+            Some(value.Anonymous.doubleValue as f32)
+        }
+    }
+
+    /// Collects one PDH sample, returning `(gpu_percent, cpu_percent)`.
+    fn sample(&mut self) -> (Option<f32>, Option<f32>) {
         let query = self.0.query;
-        let counter = self.0.counter;
+        let counter = self.0.gpu_counter;
 
         // SAFETY: `query` and `counter` remain open until `Drop` closes `query`; `&mut self`
         // prevents concurrent collection or counter-array reads on this query.
         unsafe {
             if PdhCollectQueryData(query) != ERROR_SUCCESS.0 {
-                return None;
+                return (None, None);
             }
 
             let mut buffer_size: u32 = 0;
@@ -82,13 +119,13 @@ impl PdhGpuQuery {
                         None,
                     );
                     if first_status == ERROR_SUCCESS.0 && item_count == 0 {
-                        return Some(0.0);
+                        return (Some(0.0), self.sample_cpu());
                     }
                     if first_status != PDH_MORE_DATA {
-                        return None;
+                        return (None, self.sample_cpu());
                     }
                     if buffer_size == 0 {
-                        return Some(0.0);
+                        return (Some(0.0), self.sample_cpu());
                     }
                 }
 
@@ -126,14 +163,17 @@ impl PdhGpuQuery {
                         .zip(values.iter().copied())
                         .collect();
 
-                    return Some(aggregate_gpu_engine_samples(&pairs));
+                    return (
+                        Some(aggregate_gpu_engine_samples(&pairs)),
+                        self.sample_cpu(),
+                    );
                 }
                 if status != PDH_MORE_DATA {
-                    return None;
+                    return (None, self.sample_cpu());
                 }
             }
 
-            None
+            (None, self.sample_cpu())
         }
     }
 }
@@ -149,9 +189,8 @@ impl Drop for PdhGpuQuery {
     }
 }
 
-/// Collects CPU utilization via `sysinfo` and GPU utilization via Windows PDH.
+/// Collects CPU and GPU utilization via Windows PDH counters.
 pub struct TelemetryCollector {
-    system: System,
     pdh: Option<PdhGpuQuery>,
     /// Samples since PDH init last failed; drives lazy re-init so a
     /// transient failure at startup does not disable GPU stats forever.
@@ -160,12 +199,8 @@ pub struct TelemetryCollector {
 
 impl TelemetryCollector {
     pub fn new() -> Self {
-        let mut system = System::new();
-        system.refresh_cpu_usage();
-        let pdh = PdhGpuQuery::new();
         Self {
-            system,
-            pdh,
+            pdh: PdhGpuQuery::new(),
             pdh_retry_counter: 0,
         }
     }
@@ -180,23 +215,24 @@ impl TelemetryCollector {
                 self.pdh = PdhGpuQuery::new();
             }
         }
-        self.system.refresh_cpu_usage();
-        let cpu_percent = self.system.global_cpu_usage();
-        let cpu_percent = if cpu_percent.is_finite() {
-            cpu_percent.clamp(0.0, 100.0)
-        } else {
-            0.0
+        let clean_cpu = |cpu: Option<f32>| match cpu {
+            Some(cpu) if cpu.is_finite() => cpu.clamp(0.0, 100.0),
+            _ => 0.0,
         };
 
-        let (gpu_percent, gpu_available) = match &mut self.pdh {
-            Some(pdh) => match pdh.sample() {
-                Some(gpu) => (gpu, true),
-                None => {
-                    self.pdh = None;
-                    (0.0, false)
+        let (gpu_percent, gpu_available, cpu_percent) = match &mut self.pdh {
+            Some(pdh) => {
+                let (gpu, cpu) = pdh.sample();
+                let cpu_percent = clean_cpu(cpu);
+                match gpu {
+                    Some(gpu) => (gpu, true, cpu_percent),
+                    None => {
+                        self.pdh = None;
+                        (0.0, false, cpu_percent)
+                    }
                 }
-            },
-            None => (0.0, false),
+            }
+            None => (0.0, false, 0.0),
         };
 
         TelemetrySnapshot {
@@ -265,7 +301,7 @@ pub fn aggregate_gpu_engine_samples(samples: &[(&str, f64)]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_gpu_engine_samples, parse_adapter_and_engine};
+    use super::{PdhGpuQuery, aggregate_gpu_engine_samples, parse_adapter_and_engine};
 
     #[test]
     fn empty_samples_returns_zero() {
@@ -313,6 +349,26 @@ mod tests {
             ("pid_4_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", -5.0),
         ];
         assert_eq!(aggregate_gpu_engine_samples(&samples), 100.0);
+    }
+
+    #[test]
+    fn pdh_cpu_counter_samples_within_range() {
+        // Live PDH check (same counter path `Get-Counter` exposes): the
+        // primed query must yield a finite CPU% in 0..=100 after a recollect.
+        let mut query = PdhGpuQuery::new().expect("PDH query should open");
+        // PDH timer counters intermittently report invalid data on a given
+        // collect; the collector likewise just zeroes that tick and the next
+        // sample (one interval later) succeeds.
+        let mut cpu = None;
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cpu = query.sample().1;
+            if cpu.is_some() {
+                break;
+            }
+        }
+        let cpu = cpu.expect("CPU counter should sample within 5 collects");
+        assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
     }
 
     #[test]

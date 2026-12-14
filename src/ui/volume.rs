@@ -28,55 +28,6 @@ pub fn resolve_device_nav(devices: &[AudioDevice]) -> (String, Option<String>, O
     (current_name, prev_id, next_id)
 }
 
-struct VolumeSliderWidget {
-    volume: f32,
-    is_muted: bool,
-    scale: f32,
-    height: Length,
-    palette: AppPalette,
-}
-
-impl From<VolumeSliderWidget> for Element<'_, UiMessage> {
-    fn from(widget: VolumeSliderWidget) -> Self {
-        let thumb_radius = (14.0 * widget.scale).max(10.0);
-        let track_height = (18.0 * widget.scale).max(12.0);
-        let active_color = if widget.is_muted {
-            widget.palette.accent_danger
-        } else {
-            widget.palette.accent_blue
-        };
-
-        PillSliderSpec {
-            value: if widget.volume.is_finite() {
-                widget.volume.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            enabled: true,
-            height: widget.height,
-            thumb_radius,
-            track_height,
-            track_color: widget.palette.border_strong,
-            active_color,
-            thumb_color: active_color,
-            thumb_border: Border {
-                radius: Radius::from(thumb_radius),
-                ..Border::default()
-            },
-            thumb_shadow: Shadow {
-                color: theme::with_alpha(Color::BLACK, 0.16),
-                offset: Vector::new(0.0, 1.0),
-                blur_radius: 2.0,
-            },
-            emit_step: 0.005,
-            quantize: None,
-            on_change: UiMessage::VolumeChanged,
-            on_release: Some(UiMessage::VolumeDragEnded),
-        }
-        .into()
-    }
-}
-
 fn nav_chevron_button<'a>(
     is_next: bool,
     target_id: Option<String>,
@@ -218,13 +169,36 @@ pub fn view(audio: &AudioState, palette: AppPalette) -> Element<'_, UiMessage> {
         .style(theme::icon_ghost_button_style(palette))
         .on_press(UiMessage::ToggleMute);
 
-        let slider_canvas: Element<'_, UiMessage> = Element::from(VolumeSliderWidget {
-            volume: audio.master_volume,
-            is_muted: audio.is_muted,
-            scale,
+        let thumb_radius = (14.0 * scale).max(10.0);
+        let active_color = if audio.is_muted {
+            palette.accent_danger
+        } else {
+            palette.accent_blue
+        };
+        let slider_canvas: Element<'_, UiMessage> = PillSliderSpec {
+            value: audio.master_volume,
+            enabled: true,
             height: Length::Fixed(mute_btn_sz),
-            palette,
-        });
+            thumb_radius,
+            track_height: (18.0 * scale).max(12.0),
+            track_color: palette.border_strong,
+            active_color,
+            thumb_color: active_color,
+            thumb_border: Border {
+                radius: Radius::from(thumb_radius),
+                ..Border::default()
+            },
+            thumb_shadow: Shadow {
+                color: theme::with_alpha(Color::BLACK, 0.16),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 2.0,
+            },
+            emit_step: 0.005,
+            quantize: None,
+            on_change: UiMessage::VolumeChanged,
+            on_release: Some(UiMessage::VolumeDragEnded),
+        }
+        .into();
 
         let pct_text = container(
             text(format!("{vol_pct}%"))
@@ -283,14 +257,12 @@ pub fn view(audio: &AudioState, palette: AppPalette) -> Element<'_, UiMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::AudioDeviceKind;
 
     fn dev(id: &str, name: &str, is_default: bool) -> AudioDevice {
         AudioDevice {
             id: id.to_string(),
             name: name.to_string(),
             is_default,
-            kind: AudioDeviceKind::Playback,
         }
     }
 

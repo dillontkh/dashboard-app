@@ -481,10 +481,7 @@ fn sync_subclass(hwnd: HWND, no_activate: bool, allow_minimize: bool, enforce_to
 /// friendly monitor name, and `WS_EX_NOACTIVATE` for the selected `DisplayMode`.
 pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> WindowStatus {
     let Some(hwnd) = hwnd_from_raw(raw_handle) else {
-        return WindowStatus {
-            display_mode: mode,
-            ..WindowStatus::default()
-        };
+        return WindowStatus::default();
     };
 
     // SAFETY: `hwnd` is valid; `MONITORINFOEXW::monitorInfo.cbSize` is initialized to struct size.
@@ -528,9 +525,7 @@ pub fn sync_window_behavior(raw_handle: RawWindowHandle, mode: DisplayMode) -> W
     apply_z_order(hwnd, is_true_fullscreen);
 
     WindowStatus {
-        display_mode: mode,
         is_secondary_monitor,
-        no_activate_enabled,
         monitor_name,
     }
 }

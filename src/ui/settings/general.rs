@@ -9,11 +9,10 @@ use iced::{Element, Length};
 use crate::config::{AppConfig, ClockFormat, TELEMETRY_INTERVAL_MAX_MS, TELEMETRY_INTERVAL_MIN_MS};
 use crate::theme;
 use crate::ui::UiMessage;
-use crate::ui::apple_switch::AppleSwitch;
 use crate::ui::settings::theme::{SettingsTheme, settings_input_style, settings_scrollbar};
 use crate::ui::settings::widgets::{
-    GROUP_ROW_PAD_X, SegmentItem, grouped_card, page_header, section_heading, segmented_control,
-    setting_row,
+    GROUP_ROW_PAD_X, SegmentItem, apple_switch, grouped_card, page_header, section_heading,
+    segmented_control, setting_row,
 };
 
 const MAX_DISPLAY_PATH_CHARS: usize = 38;
@@ -37,11 +36,12 @@ fn truncate_left_ellipsis(s: &str, max_chars: usize) -> String {
 
 /// Condenses a long filesystem path cleanly (`...\parent\file.toml`), handling root,
 /// UNC, forward-slash, multi-byte Unicode, and oversized single-segment paths.
-pub fn short_display_path(raw: &str) -> String {
+pub fn short_display_path(path: &Path) -> String {
+    let raw_cow = path.to_string_lossy();
+    let raw: &str = &raw_cow;
     if raw.chars().count() <= MAX_DISPLAY_PATH_CHARS {
         return raw.to_string();
     }
-    let path = Path::new(raw);
     let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
         return truncate_left_ellipsis(raw, MAX_DISPLAY_PATH_CHARS);
     };
@@ -68,7 +68,7 @@ pub fn short_display_path(raw: &str) -> String {
 pub fn view<'a>(
     draft: &'a AppConfig,
     interval_input: &'a str,
-    config_path_str: &'a str,
+    config_path: &'a Path,
     st: SettingsTheme,
 ) -> Element<'a, UiMessage> {
     let palette = st.palette;
@@ -127,17 +127,16 @@ pub fn view<'a>(
     let startup_row = setting_row(
         "Launch at Windows Startup",
         "Automatically start Xeneon Dashboard when signing in",
-        AppleSwitch::new(
+        apple_switch(
             draft.launch_at_startup,
             palette,
             st.surfaces.is_light_surface,
             UiMessage::ToggleLaunchAtStartup,
-        )
-        .into(),
+        ),
         palette,
     );
 
-    let short_path = short_display_path(config_path_str);
+    let short_path = short_display_path(config_path);
     let config_row = row![
         column![
             text("Configuration File")
@@ -211,22 +210,26 @@ mod tests {
     #[test]
     fn short_display_path_condenses_long_paths() {
         assert_eq!(
-            short_display_path(r"C:\Users\alice\AppData\Roaming\xeneon-dashboard\config.toml"),
+            short_display_path(Path::new(
+                r"C:\Users\alice\AppData\Roaming\xeneon-dashboard\config.toml"
+            )),
             "\u{2026}\\xeneon-dashboard\\config.toml"
         );
         assert_eq!(
-            short_display_path("/home/alice/.config/xeneon-dashboard/config.toml"),
+            short_display_path(Path::new(
+                "/home/alice/.config/xeneon-dashboard/config.toml"
+            )),
             "\u{2026}/xeneon-dashboard/config.toml"
         );
         // Root path with no named parent directory still condenses when long.
         let root_long = r"C:\very_long_dashboard_configuration_file_name_for_root.toml";
-        let shortened_root = short_display_path(root_long);
+        let shortened_root = short_display_path(Path::new(root_long));
         assert!(shortened_root.starts_with('\u{2026}'));
         assert!(shortened_root.chars().count() <= MAX_DISPLAY_PATH_CHARS);
         // Multi-byte Unicode short paths under char limit are left intact.
         let unicode_ok = "C:\\Users\\é\\xeneon\\config.toml";
-        assert_eq!(short_display_path(unicode_ok), unicode_ok);
-        assert_eq!(short_display_path("config.toml"), "config.toml");
+        assert_eq!(short_display_path(Path::new(unicode_ok)), unicode_ok);
+        assert_eq!(short_display_path(Path::new("config.toml")), "config.toml");
     }
 
     #[test]

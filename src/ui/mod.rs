@@ -1,4 +1,3 @@
-pub mod apple_switch;
 pub mod clock;
 pub mod color_picker;
 pub mod icons;
@@ -8,7 +7,6 @@ pub mod layout_editor;
 pub mod settings;
 pub(crate) mod slider;
 pub mod telemetry;
-pub mod transparency_slider;
 pub mod visualizer;
 pub mod volume;
 
@@ -255,7 +253,7 @@ pub struct SettingsViewCtx<'a> {
     /// bounds into (for the sticky picker pane).
     pub color_section_bounds: Arc<Mutex<Option<(f32, f32)>>>,
     pub advanced_colors_open: bool,
-    pub config_path_str: &'a str,
+    pub config_path: &'a std::path::Path,
     pub status_banner: Option<StatusBannerRef<'a>>,
 }
 

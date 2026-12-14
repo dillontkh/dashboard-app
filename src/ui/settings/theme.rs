@@ -7,6 +7,8 @@ use iced::{Background, Border, Color, Shadow, Theme, Vector};
 use crate::config::{AppConfig, ThemeMode};
 use crate::theme::{self, AppPalette};
 
+pub use crate::theme::mix_color;
+
 pub const GROUP_CARD_RADIUS: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -54,12 +56,7 @@ pub fn settings_palette(draft: &AppConfig) -> AppPalette {
             text_primary: Color::from_rgb8(0xF5, 0xF5, 0xF7),
             text_secondary: Color::from_rgb8(0xA1, 0xA1, 0xA8),
             text_muted: Color::from_rgb8(0x78, 0x78, 0x82),
-            accent_blue: resolved.accent_blue,
-            accent_hover: resolved.accent_hover,
-            accent_pressed: resolved.accent_pressed,
-            accent_indigo: resolved.accent_indigo,
-            accent_emerald: resolved.accent_emerald,
-            accent_danger: resolved.accent_danger,
+            ..resolved
         },
         ThemeMode::Light => AppPalette {
             is_dark: false,
@@ -72,23 +69,8 @@ pub fn settings_palette(draft: &AppConfig) -> AppPalette {
             text_primary: Color::from_rgb8(0x1D, 0x1D, 0x1F),
             text_secondary: Color::from_rgb8(0x6E, 0x6E, 0x73),
             text_muted: Color::from_rgb8(0x8E, 0x8E, 0x93),
-            accent_blue: resolved.accent_blue,
-            accent_hover: resolved.accent_hover,
-            accent_pressed: resolved.accent_pressed,
-            accent_indigo: resolved.accent_indigo,
-            accent_emerald: resolved.accent_emerald,
-            accent_danger: resolved.accent_danger,
+            ..resolved
         },
-    }
-}
-
-pub fn mix_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
     }
 }
 

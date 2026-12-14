@@ -34,18 +34,11 @@ impl Default for TelemetrySnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioDeviceKind {
-    Playback,
-    Recording,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
     pub is_default: bool,
-    pub kind: AudioDeviceKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,8 +71,6 @@ pub enum TrayCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WindowStatus {
-    pub display_mode: crate::config::DisplayMode,
     pub is_secondary_monitor: bool,
-    pub no_activate_enabled: bool,
     pub monitor_name: String,
 }

@@ -6,7 +6,7 @@ use iced::alignment::Horizontal;
 use iced::border::{Border, Radius};
 use iced::mouse;
 use iced::widget::{column, container, responsive, text};
-use iced::{Background, Color, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
+use iced::{Background, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 
 use crate::theme::{self, AppPalette};
 use crate::types::{VISUALIZER_BAND_COUNT, VisualizerSnapshot};
@@ -14,20 +14,6 @@ use crate::types::{VISUALIZER_BAND_COUNT, VisualizerSnapshot};
 struct SpectrumWidget<'a> {
     snapshot: &'a VisualizerSnapshot,
     palette: AppPalette,
-}
-
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
 }
 
 fn sample_band(values: &[f32; VISUALIZER_BAND_COUNT], frac: f32) -> f32 {
@@ -127,8 +113,9 @@ impl<Message> Widget<Message, Theme, Renderer> for SpectrumWidget<'_> {
                 continue;
             }
 
-            let base_color = lerp_color(self.palette.accent_blue, self.palette.accent_indigo, frac);
-            let active_fill = lerp_color(base_color, self.palette.text_primary, level * 0.14);
+            let base_color =
+                theme::mix_color(self.palette.accent_blue, self.palette.accent_indigo, frac);
+            let active_fill = theme::mix_color(base_color, self.palette.text_primary, level * 0.14);
             let bar_h = (rest_h + level * (max_bar_h - rest_h)).min(max_bar_h);
             let bar_y = bottom_y - bar_h;
 
@@ -227,10 +214,10 @@ mod tests {
     }
 
     #[test]
-    fn lerp_color_clamps_non_finite() {
-        let a = Color::from_rgb(0.0, 0.5, 1.0);
-        let b = Color::from_rgb(1.0, 0.5, 0.0);
-        assert_eq!(lerp_color(a, b, f32::NAN), a);
-        assert_eq!(lerp_color(a, b, 2.0), b);
+    fn mix_color_clamps_non_finite() {
+        let a = iced::Color::from_rgb(0.0, 0.5, 1.0);
+        let b = iced::Color::from_rgb(1.0, 0.5, 0.0);
+        assert_eq!(theme::mix_color(a, b, f32::NAN), a);
+        assert_eq!(theme::mix_color(a, b, 2.0), b);
     }
 }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, button, column, container, row, text, toggler};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Theme};
 
 use crate::theme::{self, AppPalette};
@@ -247,6 +247,57 @@ pub fn icon_button<'a>(
     .style(style)
     .on_press(message)
     .into()
+}
+
+/// macOS-style pill switch built on iced's native `toggler`, styled with
+/// the track/knob colors the custom switch widget used.
+pub fn apple_switch<'a>(
+    checked: bool,
+    palette: AppPalette,
+    is_light_surface: bool,
+    on_toggle: fn(bool) -> UiMessage,
+) -> Element<'a, UiMessage> {
+    toggler(checked)
+        .size(22.0)
+        .on_toggle(on_toggle)
+        .style(move |_theme, status| {
+            let (is_toggled, hovered) = match status {
+                toggler::Status::Active { is_toggled } => (is_toggled, false),
+                toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+                toggler::Status::Disabled => (checked, false),
+            };
+            let background = if is_toggled {
+                if hovered {
+                    palette.accent_hover
+                } else {
+                    palette.accent_blue
+                }
+            } else if is_light_surface {
+                if hovered {
+                    Color::from_rgb8(0xC2, 0xC2, 0xC8)
+                } else {
+                    Color::from_rgb8(0xD4, 0xD4, 0xDA)
+                }
+            } else if hovered {
+                Color::from_rgb8(0x48, 0x48, 0x52)
+            } else {
+                Color::from_rgb8(0x3A, 0x3A, 0x42)
+            };
+            let borderless = is_toggled || is_light_surface;
+            toggler::Style {
+                background,
+                background_border_width: if borderless { 0.0 } else { 1.0 },
+                background_border_color: if borderless {
+                    Color::TRANSPARENT
+                } else {
+                    Color::from_rgb8(0x4E, 0x4E, 0x58)
+                },
+                foreground: Color::WHITE,
+                foreground_border_width: 0.5,
+                foreground_border_color: theme::with_alpha(Color::BLACK, 0.12),
+            }
+        })
+        .into()
 }
 
 pub fn muted_danger_ghost_style(
