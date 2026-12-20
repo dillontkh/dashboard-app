@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
     pub cpu_percent: f32,
+    pub ram_percent: f32,
     pub gpu_percent: f32,
     pub gpu_available: bool,
 }
@@ -28,6 +29,7 @@ impl Default for TelemetrySnapshot {
     fn default() -> Self {
         Self {
             cpu_percent: 0.0,
+            ram_percent: 0.0,
             gpu_percent: 0.0,
             gpu_available: true,
         }

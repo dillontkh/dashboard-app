@@ -228,10 +228,11 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
             });
         }
         WidgetKind::Telemetry => {
-            let rad = (r.width.min(r.height) * 0.14).clamp(8.0, 16.0);
-            let offset = rad * 1.45;
+            let rad = (r.height * 0.14).min(r.width * 0.10).clamp(6.0, 14.0);
+            let offset = rad * 2.65;
             for (dx, color) in [
                 (-offset, palette.accent_blue),
+                (0.0, palette.accent_emerald),
                 (offset, palette.accent_indigo),
             ] {
                 let arc = Path::new(|b| {
@@ -251,7 +252,7 @@ fn draw_mini_preview(frame: &mut Frame, card: &CardRect, palette: AppPalette) {
                 );
             }
             frame.fill_text(canvas::Text {
-                content: "CPU & GPU".to_string(),
+                content: WidgetKind::Telemetry.display_name().to_string(),
                 position: Point::new(cx, cy + rad + 8.0),
                 color: palette.text_muted,
                 size: 11.0.into(),

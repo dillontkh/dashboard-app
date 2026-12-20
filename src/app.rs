@@ -1531,12 +1531,15 @@ fn apply_reload_from_disk(
     mode
 }
 
+fn rounded_percent(value: f32) -> u32 {
+    value.clamp(0.0, 100.0).round() as u32
+}
+
 fn telemetry_display_changed(prev: &TelemetrySnapshot, next: &TelemetrySnapshot) -> bool {
     prev.gpu_available != next.gpu_available
-        || prev.cpu_percent.clamp(0.0, 100.0).round() as u32
-            != next.cpu_percent.clamp(0.0, 100.0).round() as u32
-        || prev.gpu_percent.clamp(0.0, 100.0).round() as u32
-            != next.gpu_percent.clamp(0.0, 100.0).round() as u32
+        || rounded_percent(prev.cpu_percent) != rounded_percent(next.cpu_percent)
+        || rounded_percent(prev.ram_percent) != rounded_percent(next.ram_percent)
+        || rounded_percent(prev.gpu_percent) != rounded_percent(next.gpu_percent)
 }
 
 #[cfg_attr(
@@ -1890,21 +1893,31 @@ mod tests {
     fn change_detectors_suppress_identical_idle_redraws() {
         let a = TelemetrySnapshot {
             cpu_percent: 12.2,
+            ram_percent: 48.2,
             gpu_percent: 4.1,
             gpu_available: true,
         };
         let b = TelemetrySnapshot {
             cpu_percent: 12.4,
+            ram_percent: 48.4,
             gpu_percent: 4.3,
             gpu_available: true,
         };
         let c = TelemetrySnapshot {
             cpu_percent: 13.0,
+            ram_percent: 48.4,
+            gpu_percent: 4.3,
+            gpu_available: true,
+        };
+        let d = TelemetrySnapshot {
+            cpu_percent: 12.4,
+            ram_percent: 49.0,
             gpu_percent: 4.3,
             gpu_available: true,
         };
         assert!(!telemetry_display_changed(&a, &b));
         assert!(telemetry_display_changed(&a, &c));
+        assert!(telemetry_display_changed(&a, &d));
 
         let audio_a = AudioState::default();
         let mut audio_b = audio_a.clone();

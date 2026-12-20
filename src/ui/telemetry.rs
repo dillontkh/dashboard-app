@@ -12,11 +12,13 @@ use crate::types::TelemetrySnapshot;
 #[derive(Debug, PartialEq)]
 struct CacheKey {
     cpu_bits: u32,
+    ram_bits: u32,
     gpu_bits: u32,
     gpu_available: bool,
     horizontal: bool,
     gap_bits: u32,
     accent_blue: [u32; 4],
+    accent_emerald: [u32; 4],
     accent_indigo: [u32; 4],
     text_primary: [u32; 4],
     text_muted: [u32; 4],
@@ -29,14 +31,16 @@ fn color_bits(c: Color) -> [u32; 4] {
 }
 
 impl CacheKey {
-    fn from_program(p: &DualGaugeProgram<'_>) -> Self {
+    fn from_program(p: &TelemetryGaugeProgram<'_>) -> Self {
         Self {
             cpu_bits: p.cpu_percent.to_bits(),
+            ram_bits: p.ram_percent.to_bits(),
             gpu_bits: p.gpu_percent.to_bits(),
             gpu_available: p.gpu_available,
             horizontal: p.horizontal,
             gap_bits: p.gap.to_bits(),
             accent_blue: color_bits(p.palette.accent_blue),
+            accent_emerald: color_bits(p.palette.accent_emerald),
             accent_indigo: color_bits(p.palette.accent_indigo),
             text_primary: color_bits(p.palette.text_primary),
             text_muted: color_bits(p.palette.text_muted),
@@ -80,9 +84,10 @@ impl TelemetryCaches {
     }
 }
 
-struct DualGaugeProgram<'a> {
+struct TelemetryGaugeProgram<'a> {
     caches: &'a TelemetryCaches,
     cpu_percent: f32,
+    ram_percent: f32,
     gpu_percent: f32,
     gpu_available: bool,
     horizontal: bool,
@@ -211,7 +216,7 @@ fn draw_single_gauge(
     });
 }
 
-impl<Message> canvas::Program<Message, Theme, Renderer> for DualGaugeProgram<'_> {
+impl<Message> canvas::Program<Message, Theme, Renderer> for TelemetryGaugeProgram<'_> {
     type State = ();
 
     fn draw(
@@ -225,50 +230,39 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for DualGaugeProgram<'_>
         self.caches.sync_key(CacheKey::from_program(self));
         let geom = self.caches.combined.draw(renderer, bounds.size(), |frame| {
             let size = bounds.size();
-            if self.horizontal {
-                let cell_w = ((size.width - self.gap) * 0.5).max(20.0);
-                let cell_size = Size::new(cell_w, size.height);
-                draw_single_gauge(
-                    frame,
-                    Point::ORIGIN,
-                    cell_size,
-                    "cpu",
-                    self.cpu_percent,
-                    true,
-                    self.palette.accent_blue,
-                    self.palette,
-                );
-                draw_single_gauge(
-                    frame,
+            let gauges = [
+                ("cpu", self.cpu_percent, true, self.palette.accent_blue),
+                ("ram", self.ram_percent, true, self.palette.accent_emerald),
+                (
+                    "gpu",
+                    self.gpu_percent,
+                    self.gpu_available,
+                    self.palette.accent_indigo,
+                ),
+            ];
+            let (cell_size, step) = if self.horizontal {
+                let cell_w = ((size.width - self.gap * 2.0) / 3.0).max(20.0);
+                (
+                    Size::new(cell_w, size.height),
                     Point::new(cell_w + self.gap, 0.0),
-                    cell_size,
-                    "gpu",
-                    self.gpu_percent,
-                    self.gpu_available,
-                    self.palette.accent_indigo,
-                    self.palette,
-                );
+                )
             } else {
-                let cell_h = ((size.height - self.gap) * 0.5).max(20.0);
-                let cell_size = Size::new(size.width, cell_h);
-                draw_single_gauge(
-                    frame,
-                    Point::ORIGIN,
-                    cell_size,
-                    "cpu",
-                    self.cpu_percent,
-                    true,
-                    self.palette.accent_blue,
-                    self.palette,
-                );
-                draw_single_gauge(
-                    frame,
+                let cell_h = ((size.height - self.gap * 2.0) / 3.0).max(20.0);
+                (
+                    Size::new(size.width, cell_h),
                     Point::new(0.0, cell_h + self.gap),
+                )
+            };
+            for (idx, (label, percent, available, accent)) in (0_u8..).zip(gauges) {
+                let i = f32::from(idx);
+                draw_single_gauge(
+                    frame,
+                    Point::new(step.x * i, step.y * i),
                     cell_size,
-                    "gpu",
-                    self.gpu_percent,
-                    self.gpu_available,
-                    self.palette.accent_indigo,
+                    label,
+                    percent,
+                    available,
+                    accent,
                     self.palette,
                 );
             }
@@ -284,6 +278,7 @@ pub fn view<'a, Message: 'a>(
     palette: AppPalette,
 ) -> Element<'a, Message> {
     let cpu_percent = telemetry.cpu_percent;
+    let ram_percent = telemetry.ram_percent;
     let gpu_percent = telemetry.gpu_percent;
     let gpu_available = telemetry.gpu_available;
 
@@ -295,9 +290,10 @@ pub fn view<'a, Message: 'a>(
         let show_header = h >= 180.0;
         let header_size = (17.0 * s).round().clamp(11.0, 22.0);
 
-        let gauges = Canvas::new(DualGaugeProgram {
+        let gauges = Canvas::new(TelemetryGaugeProgram {
             caches,
             cpu_percent,
+            ram_percent,
             gpu_percent,
             gpu_available,
             horizontal: w >= h * 0.95,
@@ -346,9 +342,10 @@ mod tests {
         let dark = theme::palette(ThemeMode::Dark);
         let light = theme::palette(ThemeMode::Light);
 
-        let p1 = DualGaugeProgram {
+        let p1 = TelemetryGaugeProgram {
             caches: &caches,
             cpu_percent: 25.0,
+            ram_percent: 50.0,
             gpu_percent: 10.0,
             gpu_available: true,
             horizontal: true,
@@ -358,12 +355,48 @@ mod tests {
         caches.sync_key(CacheKey::from_program(&p1));
         assert!(caches.last_key.lock().unwrap().is_some());
 
-        let p2 = DualGaugeProgram {
+        let p2 = TelemetryGaugeProgram {
             palette: light,
             ..p1
         };
         let k2 = CacheKey::from_program(&p2);
         assert_ne!(caches.last_key.lock().unwrap().as_ref(), Some(&k2));
         caches.sync_key(k2);
+    }
+
+    #[test]
+    fn telemetry_caches_invalidate_when_ram_or_emerald_changes() {
+        let caches = TelemetryCaches::default();
+        let dark = theme::palette(ThemeMode::Dark);
+
+        let p1 = TelemetryGaugeProgram {
+            caches: &caches,
+            cpu_percent: 25.0,
+            ram_percent: 50.0,
+            gpu_percent: 10.0,
+            gpu_available: true,
+            horizontal: true,
+            gap: 10.0,
+            palette: dark,
+        };
+        caches.sync_key(CacheKey::from_program(&p1));
+
+        let p_ram = TelemetryGaugeProgram {
+            ram_percent: 51.0,
+            ..p1
+        };
+        let k_ram = CacheKey::from_program(&p_ram);
+        assert_ne!(caches.last_key.lock().unwrap().as_ref(), Some(&k_ram));
+        caches.sync_key(k_ram);
+
+        let mut custom_palette = dark;
+        custom_palette.accent_emerald = Color::from_rgb(0.2, 0.9, 0.5);
+        let p_emerald = TelemetryGaugeProgram {
+            palette: custom_palette,
+            ..p_ram
+        };
+        let k_emerald = CacheKey::from_program(&p_emerald);
+        assert_ne!(caches.last_key.lock().unwrap().as_ref(), Some(&k_emerald));
+        caches.sync_key(k_emerald);
     }
 }

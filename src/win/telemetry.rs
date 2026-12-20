@@ -1,4 +1,4 @@
-//! CPU and GPU telemetry collection via Windows PDH counters.
+//! CPU, RAM, and GPU telemetry collection via Windows PDH counters and `GlobalMemoryStatusEx`.
 
 use crate::types::TelemetrySnapshot;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use windows::Win32::System::Performance::{
     PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
     PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::core::{PCWSTR, w};
 
 /// Retry interval (in telemetry poll ticks) before re-creating a failed/unavailable PDH GPU query.
@@ -189,7 +190,29 @@ impl Drop for PdhGpuQuery {
     }
 }
 
-/// Collects CPU and GPU utilization via Windows PDH counters.
+fn compute_ram_percent(total_phys: u64, avail_phys: u64) -> Option<f32> {
+    if total_phys == 0 {
+        return None;
+    }
+    let used = total_phys.saturating_sub(avail_phys);
+    Some(((used as f64 / total_phys as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+fn sample_ram_percent() -> Option<f32> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>())
+            .expect("MEMORYSTATUSEX size fits in u32"),
+        ..Default::default()
+    };
+    // SAFETY: `status` is properly initialized with `dwLength` set to its byte size,
+    // and `&mut status` is a valid, aligned, writable pointer for the duration of the call.
+    let status_result = unsafe { GlobalMemoryStatusEx(&mut status) };
+    status_result
+        .ok()
+        .and_then(|()| compute_ram_percent(status.ullTotalPhys, status.ullAvailPhys))
+}
+
+/// Collects CPU, RAM, and GPU utilization via Windows PDH counters and `GlobalMemoryStatusEx`.
 pub struct TelemetryCollector {
     pdh: Option<PdhGpuQuery>,
     /// Samples since PDH init last failed; drives lazy re-init so a
@@ -235,8 +258,13 @@ impl TelemetryCollector {
             None => (0.0, false, 0.0),
         };
 
+        let ram_percent = sample_ram_percent()
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 100.0));
+
         TelemetrySnapshot {
             cpu_percent,
+            ram_percent,
             gpu_percent,
             gpu_available,
         }
@@ -301,7 +329,10 @@ pub fn aggregate_gpu_engine_samples(samples: &[(&str, f64)]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PdhGpuQuery, aggregate_gpu_engine_samples, parse_adapter_and_engine};
+    use super::{
+        PdhGpuQuery, aggregate_gpu_engine_samples, compute_ram_percent, parse_adapter_and_engine,
+        sample_ram_percent,
+    };
 
     #[test]
     fn empty_samples_returns_zero() {
@@ -382,5 +413,21 @@ mod tests {
             parse_adapter_and_engine("pid_1_eng_0_engtype_Copy"),
             ("", "Copy")
         );
+    }
+
+    #[test]
+    fn compute_ram_percent_handles_edge_cases() {
+        assert_eq!(compute_ram_percent(0, 0), None);
+        assert_eq!(compute_ram_percent(16_000, 16_000), Some(0.0));
+        assert_eq!(compute_ram_percent(16_000, 0), Some(100.0));
+        assert_eq!(compute_ram_percent(16_000, 20_000), Some(0.0));
+        let pct = compute_ram_percent(16_000, 4_000).expect("typical ratio");
+        assert!((pct - 75.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn global_memory_status_samples_within_range() {
+        let pct = sample_ram_percent().expect("GlobalMemoryStatusEx should succeed");
+        assert!(pct.is_finite() && (0.0..=100.0).contains(&pct));
     }
 }

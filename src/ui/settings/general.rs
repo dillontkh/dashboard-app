@@ -102,7 +102,7 @@ pub fn view<'a>(
     let interval_valid = is_valid_telemetry_interval(interval_input);
 
     let interval_row = setting_row(
-        "CPU & GPU Poll Interval",
+        "CPU, RAM & GPU Poll Interval",
         format!(
             "Milliseconds between sensor updates ({TELEMETRY_INTERVAL_MIN_MS}\u{2013}{TELEMETRY_INTERVAL_MAX_MS} ms)"
         ),

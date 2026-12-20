@@ -70,7 +70,7 @@ impl WidgetKind {
         match self {
             WidgetKind::Clock => "Clock",
             WidgetKind::Volume => "Volume & Audio",
-            WidgetKind::Telemetry => "CPU & GPU",
+            WidgetKind::Telemetry => "CPU, RAM & GPU",
             WidgetKind::Visualizer => "Visualizer",
             WidgetKind::Launcher => "Applications",
         }
